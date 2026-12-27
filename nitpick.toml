@@ -32,7 +32,7 @@ lld-flags     = ["-static"]
 #   npkgui
 #   npkrender-gui
 #   npkrender-fb
-#   npkvulkan
+#   npkrender-gpu and npkvulkan (linked through npkrender-gui; no function of either is called from here)
 #   npkbus      (the AT-SPI numbering and node types of PORT-BUS-09 only; no bus connection)
 #   npkimg
 #   npkcompress (LZ4 frame and XXH64, for .npkreplay and the golden manifest)
