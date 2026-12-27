@@ -33,10 +33,11 @@ lld-flags     = ["-static"]
 #   npkrender-gui
 #   npkrender-fb
 #   npkvulkan
-#   npkbus
+#   npkbus      (the AT-SPI numbering and node types of PORT-BUS-09 only; no bus connection)
 #   npkimg
-#   npkvideo
-#   npkdocview
+#   npkcompress (LZ4 frame and XXH64, for .npkreplay and the golden manifest)
+# It does not depend on npkvideo, npkdocview, npkterm or npkaudio: those repositories use this harness for their
+# own widget tests, so it must be buildable as soon as npkgui is (blueprint section 2.3).
 [dependencies]
 
 # Compile, link, run, exit 0. Add a table for each suite as its directory gets its first test, not before.
