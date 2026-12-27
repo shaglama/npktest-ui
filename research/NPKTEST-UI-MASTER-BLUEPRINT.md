@@ -65,16 +65,21 @@ npktest-ui/
 ├── scripts/
 │   ├── build.sh                             # npkc --extra-picky=no-wildx builder (libnpktest_ui + npktest-ui CLI runner)
 │   ├── verify_seed.sh                       # Phase-0 seed -O0/-O2 parity + NIKOS SAFE gate
+│   ├── verify_nikos_all.sh                  # NIKOS & npkprove gate across all 12 ports
 │   └── run_headless_selftest_ci.sh          # Zero-X11/Wayland, 64MiB-/dev/shm-safe framebuffer + lavapipe self-test suite
 ├── src/
+│   ├── bin/
+│   │   └── npktest_ui_cli.npk               # WP-TUI-25: Parallel CLI runner, shards & JUnit/JSON summary
 │   ├── contracts/
 │   │   ├── test_types.npk                   # PORT-TUI-01: HarnessConfig, BackendMode (FbCpu, VkLavapipe, DualLockstep), VirtualClock, ETui*
 │   │   └── assertion_report.npk             # PORT-TUI-02: DiffVerdict, A11yViolation, WcagLevel (AA, AAA), ShrunkTraceReport
 │   ├── harness/
 │   │   ├── virtual_clock_pump.npk           # PORT-TUI-03: FakeAsync pump(), pump_us(), pump_and_settle_bounded() (perpetual-ticker aware!)
+│   │   ├── dual_backend_lockstep.npk        # WP-TUI-05: npkrender-fb <-> lavapipe lockstep harness
 │   │   └── headless_surface_host.npk        # PORT-TUI-04: Zero-/dev/shm heap FB host + pinned lavapipe offscreen VkImage readback + pinned font loader
 │   ├── locators/
 │   │   ├── atspi_semantic_query.npk         # PORT-TUI-05: Bulk org.a11y.atspi.Cache semantic locators (by_role_name, by_label, by_anvil_id)
+│   │   ├── scenario_steps.npk               # WP-TUI-09: Declarative (Locator, Action, Expect) scenario steps
 │   │   └── synthetic_input_driver.npk       # PORT-TUI-06: HiDPI (1.0x..2.0x) pointer/drag/wheel, XKB/Kitty key chords, clipboard & IME preedit injector
 │   ├── perceptual/
 │   │   ├── yiq_oklab_vysniauskas.npk        # PORT-TUI-07: 64x64 SIMD tile cull + integer YIQ / OKLab-HyAB + Vysniauskas (2009) 3x3 AA + Wang SSIM
@@ -84,6 +89,8 @@ npktest-ui/
 │   │   └── atspi_tree_tabring.npk           # PORT-TUI-10: Per-frame AT-SPI2 state bitset verifier + modal-aware finite Tab/Shift+Tab cycle prover
 │   └── fuzz_replay/
 │       ├── stateful_shrinker.npk            # PORT-TUI-11: Lockstep ReferenceStateMachine + paired-event shrinker + EDriverFault chaos injector
+│       ├── chaos_injector.npk               # WP-TUI-22: Mid-frame EDriverFault/SIGKILL/ENOMEM/EINTR injector
+│       ├── report_watch_stream.npk          # WP-TUI-24: Escaped npkdocview report & AF_UNIX-only watch stream
 │       └── qoi_lz4_replay_bundle.npk        # PORT-TUI-12: .npkreplay writer/player (npkvideo QOI+LZ4 + shrunk .npk test + escaped npkdocview report)
 └── tests/
     ├── test_yiq_aa_and_ssim_precision.npk   # Proves 1-LSB Slug vs FB AA passes while 1px shifted border & missing 6x6 status dot fail!
@@ -116,36 +123,38 @@ npktest-ui/
 - **Track E (`WP-TUI-20..24`) — Stateful Property-Based Fuzzer, Paired-Event Shrinker & `QOI+LZ4` `.npkreplay` Artifacts**
 - **Track F (`WP-TUI-25..28`) — CLI Runner, NIKOS / `npkprove` Soundness Proofs & `64 MiB` `/dev/shm` Container CI**
 
-| WP ID | Track | Work Package Title | Primary Deliverables | Prerequisites | Verification Gate |
-| :--- | :---: | :--- | :--- | :--- | :--- |
-| **`WP-TUI-01`** | A | Skeleton Init, Vendored Test Fonts & Contracts (`PORT-TUI-01`, `02`) | `nitpick.toml`, deterministic OFL/Apache TTF assets (`assets/fonts/`), `test_types.npk`, `assertion_report.npk` | Repo `8aabfed` | `AT-TUI-01` |
-| **`WP-TUI-02`** | A | `FakeAsync` Microsecond Virtual Clock & Ticker Registry (`PORT-TUI-03`) | `virtual_clock_advance_us`, `pump()`, `pump_us()`, perpetual-animation tags (`CursorBlink`, `Spinner`) & bounded `pump_and_settle` | `WP-TUI-01` | `AT-TUI-02` |
-| **`WP-TUI-03`** | A | Zero-`/dev/shm` Headless `npkrender-fb` Surface Host | Anonymous-heap `Bgra8Premul` 4K framebuffer host immune to Docker's `64 MiB` `/dev/shm` `SIGBUS` cap + pinned font binder | `WP-TUI-02` | `AT-TUI-03`, `AT-TUI-05` |
-| **`WP-TUI-04`** | A | Headless Mesa `lavapipe` Offscreen `VkImage` Readback Host (`PORT-TUI-04`) | Pins `VK_ICD_FILENAMES`/`VK_DRIVER_FILES` to `lvp_icd*.json`; offscreen `VkImage` -> linear buffer readback (`0` WSI surface needed!) | `WP-TUI-03` | `AT-TUI-04` |
-| **`WP-TUI-05`** | A | Dual-Backend (`npkrender-fb` <-> `lavapipe` `npkvulkan`) Lockstep Harness | Runs identical scenario across CPU & Vulkan backends simultaneously and feeds frames directly to `PORT-TUI-07` | `WP-TUI-04`, `WP-TUI-13` | `AT-TUI-04`, `AT-TUI-11` |
-| **`WP-TUI-06`** | B | Bulk `org.a11y.atspi.Cache` In-Memory Semantic Tree Query (`PORT-TUI-05`) | Zero-D-Bus-roundtrip `by_role_name`, `by_label`, `by_text`, and `by_anvil_id` escape-hatch locators with ambiguity diagnostics | `WP-TUI-02` | `AT-TUI-06` |
-| **`WP-TUI-07`** | B | Multi-Button Pointer, Smooth Drag, Wheel & Fractional HiDPI Injector | Coordinate projection from AT-SPI2 `Component.GetExtents` across `1.0x`, `1.25x`, `1.5x`, and `2.0x` DPI matrices | `WP-TUI-06` | `AT-TUI-07` |
-| **`WP-TUI-08`** | B | XKB / Kitty Keyboard Chord, Bracketed-Paste & IME Preedit Driver (`PORT-TUI-06`) | Full key-down/repeat/up, modifier chords, CJK preedit composition commit/cancel, and simulated X11/Wayland clipboard | `WP-TUI-07` | `AT-TUI-07`, `AT-TUI-08` |
-| **`WP-TUI-09`** | B | Declarative `(Locator, Action, Expect)` Scenario Step Builder | `nornir-robotui`-style readable Nitpick scenario DSL supporting both headless batch CI and live `AF_UNIX` watch streaming | `WP-TUI-08` | `AT-TUI-06`, `AT-TUI-19` |
-| **`WP-TUI-10`** | C | `64x64` `u64x4` SIMD Tile Equality Cull & Active-Tile Dirty Map | Fast-paths unchanged `64x64` tiles across `1080p` (`510` tiles) & `4K` (`2,040` tiles) in `< 0.25 ms` | `WP-TUI-01` | `AT-TUI-09` |
-| **`WP-TUI-11`** | C | Integer Kotsarenko & Ramos YIQ + OKLab/HyAB Perceptual Metrics | `yiq_perceptual_delta_scaled` (`max = 35,215`, matrix scaled by `10^6`, squares divided by `10^6`, weighted sum `(sum + 5·10^9) / 10^10`, as in the seed) + fixed-point OKLab/HyAB color distance (`0` floats, `-O0 == -O2`) | `WP-TUI-10` | `AT-TUI-10` |
-| **`WP-TUI-12`** | C | Vytautas Vyšniauskas (2009) `3x3` Anti-Aliased Slope Detector | `zeroes <= 2` + sign-change + `hasManySiblings` dual-image check, centered on each frame in turn, isolating 1-LSB Slug vs `4xN` glyph AA edges | `WP-TUI-11` | `AT-TUI-11` |
-| **`WP-TUI-13`** | C | `8x8` Sliding-Window Failure Density & 8-Bit Wang SSIM (`PORT-TUI-07`) | Rejects localized `>= 1px` border shifts / missing small icons even when global failure ratio is `< 0.01%` | `WP-TUI-12` | `AT-TUI-10`, `AT-TUI-11` |
-| **`WP-TUI-14`** | C | `openat2` Confined Golden Store & 3-Panel Heatmap Writer (`PORT-TUI-08`) | Opens every path with `openat2` (`437`) and `RESOLVE_BENEATH \| RESOLVE_NO_SYMLINKS`, rejecting `..` and symlinks in any component (`O_NOFOLLOW` checks only the last one), and emits `(Expected \| Actual \| AA-Classified Heatmap)` PNGs via `npkimg` | `WP-TUI-13` | `AT-TUI-12`, `AT-TUI-19` |
-| **`WP-TUI-15`** | D | W3C May-2021 (`0.04045`) `Q24` sRGB Luminance & Contrast Auditor | Exact 256-entry `Q24` LUT checking text runs (`4.5:1` AA / `7.0:1` AAA) and UI component boundaries (`3.0:1` AA) | `WP-TUI-01` | `AT-TUI-13` |
-| **`WP-TUI-16`** | D | WCAG 2.2 SC 2.5.8 (`24x24` + Circle Spacing) & SC 2.5.5 (`44x44`) Solver | `wcag22_sc258_target_ok` spatial neighbor check, passing each neighbor's own `(nb_w, nb_h)`, across all visible interactive `GetExtents` boxes | `WP-TUI-06`, `WP-TUI-15` | `AT-TUI-14` |
-| **`WP-TUI-17`** | D | WCAG 2.2 SC 2.4.11 Focus Occlusion & SC 2.4.13 `2px`-Perimeter Auditor (`PORT-TUI-09`) | Verifies z-order non-occlusion on focus + unfocused-vs-focused pixel contrast area `>= 4w + 4h - (16 - 4\pi)r` | `WP-TUI-13`, `WP-TUI-16` | `AT-TUI-15` |
-| **`WP-TUI-18`** | D | Per-Frame AT-SPI2 Bitset & Role-Naming Verifier (`PORT-TUI-10`) | `atspi_node_invariants_ok` hooked automatically onto every `pump()` call (opt-out only via explicit waiver reason!) | `WP-TUI-06` | `AT-TUI-16` |
-| **`WP-TUI-19`** | D | Modal-Aware Finite `Tab` / `Shift+Tab` Focus-Ring Cycle Prover | Automatically walks focus rings, detects dead-end focus traps or unreachable `FOCUSABLE` controls, and verifies `Esc` modal pop | `WP-TUI-08`, `WP-TUI-18` | `AT-TUI-16` |
-| **`WP-TUI-20`** | E | Lockstep `UiStateMachine` & Deterministic PRNG Action Generator | Generates valid pointer, keyboard, resize, DPI, scroll, and clipboard sequences against user `@invariant()` predicates | `WP-TUI-08` | `AT-TUI-17` |
-| **`WP-TUI-21`** | E | Paired-Event Trace Shrinker (`PORT-TUI-11`, `proptest #671` Safe) | `next_shrunk_pair_count` binary/delta deletion preserving `(MouseDown..MouseUp)` & `(ImeStart..ImeEnd)` pairing under timeout cap | `WP-TUI-20` | `AT-TUI-17` |
-| **`WP-TUI-22`** | E | Mid-Frame Chaos Fault Injector (`EDriverFault`, `SIGKILL`, `ENOMEM`, `EINTR`) | Injects simulated `npkvk_drv` GPU crashes, `npkpw_drv` audio restarts, and bounded arena pressure at arbitrary frame boundaries | `WP-TUI-05`, `WP-TUI-21` | `AT-TUI-18` |
-| **`WP-TUI-23`** | E | `.npkreplay` `QOI-Stream + LZ4` Failure Bundle & Reproducer Generator (`PORT-TUI-12`) | Packages `npkvideo` lossless `QOI+LZ4` screen recording + shrunk standalone `.npk` regression test + per-frame AT-SPI2 log | `WP-TUI-14`, `WP-TUI-21` | `AT-TUI-18`, `AT-TUI-20` |
-| **`WP-TUI-24`** | E | XSS/Injection-Safe `npkdocview` Visual Report & `AF_UNIX`-Only Watch Stream | Strictly escapes all widget labels/AT-SPI2 strings; forbids LAN HTTP/WS listeners (`CVE-2026-114126`/`114125` immunity!) | `WP-TUI-23` | `AT-TUI-19` |
-| **`WP-TUI-25`** | F | Parallel `npktest-ui` CLI Runner, Shard Balancer & JUnit/JSON Summary | Multi-worker deterministic seed runner (`--update-goldens`, `--wcag=aa\|aaa`, `--backend=fb\|lavapipe\|dual`, `--seed=HEX`) | `WP-TUI-01..24` | `AT-TUI-20` |
-| **`WP-TUI-26`** | F | NIKOS & `npkprove` Formal Soundness Gate Across All 12 Ports | `SROA -> ikos-pp -> ikos-analyzer` `0` errors / `0` warnings across perceptual math, WCAG geometry, AT-SPI2 & shrinker | `WP-TUI-25` | `AT-TUI-21` |
-| **`WP-TUI-27`** | F | Cross-Distro Determinism & `64 MiB` `/dev/shm` Container Stress Suite | Proves bit-identical `npkrender-fb` hashes across `-O0`/`-O2` and `0` `SIGBUS` under `mount -o size=64M /dev/shm` | `WP-TUI-26` | `AT-TUI-03`, `AT-TUI-05`, `AT-TUI-22` |
-| **`WP-TUI-28`** | F | Release Packaging, Authoring Guide & `run_headless_selftest_ci.sh` | Complete `README.md`, `roadmap/MILESTONES.md`, and 1-command headless Linux CI gate | `WP-TUI-27` | `AT-TUI-22` |
+A WP writes only the files its row names, plus a unit test of its own at `tests/unit/<WP ID>.npk`. Where rows share a file (`part 1`, `part 2`, ...), each part depends on the one before it, so two of them never run at the same time.
+
+| WP ID | Track | Work Package Title | Exclusive Writable File(s) | Primary Deliverables | Prerequisites | Verification Gate |
+| :--- | :---: | :--- | :--- | :--- | :--- | :--- |
+| **`WP-TUI-01`** | A | Skeleton Init, Vendored Test Fonts & Contracts (`PORT-TUI-01`, `02`) | `nitpick.toml`, `scripts/build.sh`, `scripts/verify_seed.sh`, `assets/fonts/*`, `src/contracts/test_types.npk`, `src/contracts/assertion_report.npk` | `nitpick.toml`, deterministic OFL/Apache TTF assets (`assets/fonts/`), `test_types.npk`, `assertion_report.npk` | Repo `8aabfed` | `AT-TUI-01` |
+| **`WP-TUI-02`** | A | `FakeAsync` Microsecond Virtual Clock & Ticker Registry (`PORT-TUI-03`) | `src/harness/virtual_clock_pump.npk` | `virtual_clock_advance_us`, `pump()`, `pump_us()`, perpetual-animation tags (`CursorBlink`, `Spinner`) & bounded `pump_and_settle` | `WP-TUI-01` | `AT-TUI-02` |
+| **`WP-TUI-03`** | A | Zero-`/dev/shm` Headless `npkrender-fb` Surface Host | `src/harness/headless_surface_host.npk` (part 1) | Anonymous-heap `Bgra8Premul` 4K framebuffer host immune to Docker's `64 MiB` `/dev/shm` `SIGBUS` cap + pinned font binder | `WP-TUI-02` | `AT-TUI-03`, `AT-TUI-05` |
+| **`WP-TUI-04`** | A | Headless Mesa `lavapipe` Offscreen `VkImage` Readback Host (`PORT-TUI-04`) | `src/harness/headless_surface_host.npk` (part 2) | Pins `VK_ICD_FILENAMES`/`VK_DRIVER_FILES` to `lvp_icd*.json`; offscreen `VkImage` -> linear buffer readback (`0` WSI surface needed!) | `WP-TUI-03` | `AT-TUI-04` |
+| **`WP-TUI-05`** | A | Dual-Backend (`npkrender-fb` <-> `lavapipe` `npkvulkan`) Lockstep Harness | `src/harness/dual_backend_lockstep.npk` | Runs identical scenario across CPU & Vulkan backends simultaneously and feeds frames directly to `PORT-TUI-07` | `WP-TUI-04`, `WP-TUI-13` | `AT-TUI-04`, `AT-TUI-11` |
+| **`WP-TUI-06`** | B | Bulk `org.a11y.atspi.Cache` In-Memory Semantic Tree Query (`PORT-TUI-05`) | `src/locators/atspi_semantic_query.npk` | Zero-D-Bus-roundtrip `by_role_name`, `by_label`, `by_text`, and `by_anvil_id` escape-hatch locators with ambiguity diagnostics | `WP-TUI-02` | `AT-TUI-06` |
+| **`WP-TUI-07`** | B | Multi-Button Pointer, Smooth Drag, Wheel & Fractional HiDPI Injector | `src/locators/synthetic_input_driver.npk` (part 1) | Coordinate projection from AT-SPI2 `Component.GetExtents` across `1.0x`, `1.25x`, `1.5x`, and `2.0x` DPI matrices | `WP-TUI-06` | `AT-TUI-07` |
+| **`WP-TUI-08`** | B | XKB / Kitty Keyboard Chord, Bracketed-Paste & IME Preedit Driver (`PORT-TUI-06`) | `src/locators/synthetic_input_driver.npk` (part 2) | Full key-down/repeat/up, modifier chords, CJK preedit composition commit/cancel, and simulated X11/Wayland clipboard | `WP-TUI-07` | `AT-TUI-07`, `AT-TUI-08` |
+| **`WP-TUI-09`** | B | Declarative `(Locator, Action, Expect)` Scenario Step Builder | `src/locators/scenario_steps.npk` | `nornir-robotui`-style readable Nitpick scenario DSL supporting both headless batch CI and live `AF_UNIX` watch streaming | `WP-TUI-08` | `AT-TUI-06`, `AT-TUI-19` |
+| **`WP-TUI-10`** | C | `64x64` `u64x4` SIMD Tile Equality Cull & Active-Tile Dirty Map | `src/perceptual/yiq_oklab_vysniauskas.npk` (part 1) | Fast-paths unchanged `64x64` tiles across `1080p` (`510` tiles) & `4K` (`2,040` tiles) in `< 0.25 ms` | `WP-TUI-01` | `AT-TUI-09` |
+| **`WP-TUI-11`** | C | Integer Kotsarenko & Ramos YIQ + OKLab/HyAB Perceptual Metrics | `src/perceptual/yiq_oklab_vysniauskas.npk` (part 2) | `yiq_perceptual_delta_scaled` (`max = 35,215`, matrix scaled by `10^6`, squares divided by `10^6`, weighted sum `(sum + 5·10^9) / 10^10`, as in the seed) + fixed-point OKLab/HyAB color distance (`0` floats, `-O0 == -O2`) | `WP-TUI-10` | `AT-TUI-10` |
+| **`WP-TUI-12`** | C | Vytautas Vyšniauskas (2009) `3x3` Anti-Aliased Slope Detector | `src/perceptual/yiq_oklab_vysniauskas.npk` (part 3) | `zeroes <= 2` + sign-change + `hasManySiblings` dual-image check, centered on each frame in turn, isolating 1-LSB Slug vs `4xN` glyph AA edges | `WP-TUI-11` | `AT-TUI-11` |
+| **`WP-TUI-13`** | C | `8x8` Sliding-Window Failure Density & 8-Bit Wang SSIM (`PORT-TUI-07`) | `src/perceptual/yiq_oklab_vysniauskas.npk` (part 4), `tests/test_yiq_aa_and_ssim_precision.npk` | Rejects localized `>= 1px` border shifts / missing small icons even when global failure ratio is `< 0.01%` | `WP-TUI-12` | `AT-TUI-10`, `AT-TUI-11` |
+| **`WP-TUI-14`** | C | `openat2` Confined Golden Store & 3-Panel Heatmap Writer (`PORT-TUI-08`) | `src/perceptual/golden_store_confined.npk` | Opens every path with `openat2` (`437`) and `RESOLVE_BENEATH \| RESOLVE_NO_SYMLINKS`, rejecting `..` and symlinks in any component (`O_NOFOLLOW` checks only the last one), and emits `(Expected \| Actual \| AA-Classified Heatmap)` PNGs via `npkimg` | `WP-TUI-13` | `AT-TUI-12`, `AT-TUI-19` |
+| **`WP-TUI-15`** | D | W3C May-2021 (`0.04045`) `Q24` sRGB Luminance & Contrast Auditor | `src/a11y_audit/wcag22_geometry_contrast.npk` (part 1) | Exact 256-entry `Q24` LUT checking text runs (`4.5:1` AA / `7.0:1` AAA) and UI component boundaries (`3.0:1` AA) | `WP-TUI-01` | `AT-TUI-13` |
+| **`WP-TUI-16`** | D | WCAG 2.2 SC 2.5.8 (`24x24` + Circle Spacing) & SC 2.5.5 (`44x44`) Solver | `src/a11y_audit/wcag22_geometry_contrast.npk` (part 2) | `wcag22_sc258_target_ok` spatial neighbor check, passing each neighbor's own `(nb_w, nb_h)`, across all visible interactive `GetExtents` boxes | `WP-TUI-06`, `WP-TUI-15` | `AT-TUI-14` |
+| **`WP-TUI-17`** | D | WCAG 2.2 SC 2.4.11 Focus Occlusion & SC 2.4.13 `2px`-Perimeter Auditor (`PORT-TUI-09`) | `src/a11y_audit/wcag22_geometry_contrast.npk` (part 3) | Verifies z-order non-occlusion on focus + unfocused-vs-focused pixel contrast area `>= 4w + 4h - (16 - 4\pi)r` | `WP-TUI-13`, `WP-TUI-16` | `AT-TUI-15` |
+| **`WP-TUI-18`** | D | Per-Frame AT-SPI2 Bitset & Role-Naming Verifier (`PORT-TUI-10`) | `src/a11y_audit/atspi_tree_tabring.npk` (part 1) | `atspi_node_invariants_ok` hooked automatically onto every `pump()` call (opt-out only via explicit waiver reason!) | `WP-TUI-06` | `AT-TUI-16` |
+| **`WP-TUI-19`** | D | Modal-Aware Finite `Tab` / `Shift+Tab` Focus-Ring Cycle Prover | `src/a11y_audit/atspi_tree_tabring.npk` (part 2), `tests/test_wcag22_and_atspi_auditor.npk` | Automatically walks focus rings, detects dead-end focus traps or unreachable `FOCUSABLE` controls, and verifies `Esc` modal pop | `WP-TUI-08`, `WP-TUI-18` | `AT-TUI-16` |
+| **`WP-TUI-20`** | E | Lockstep `UiStateMachine` & Deterministic PRNG Action Generator | `src/fuzz_replay/stateful_shrinker.npk` (part 1) | Generates valid pointer, keyboard, resize, DPI, scroll, and clipboard sequences against user `@invariant()` predicates | `WP-TUI-08` | `AT-TUI-17` |
+| **`WP-TUI-21`** | E | Paired-Event Trace Shrinker (`PORT-TUI-11`, `proptest #671` Safe) | `src/fuzz_replay/stateful_shrinker.npk` (part 2) | `next_shrunk_pair_count` binary/delta deletion preserving `(MouseDown..MouseUp)` & `(ImeStart..ImeEnd)` pairing under timeout cap | `WP-TUI-20` | `AT-TUI-17` |
+| **`WP-TUI-22`** | E | Mid-Frame Chaos Fault Injector (`EDriverFault`, `SIGKILL`, `ENOMEM`, `EINTR`) | `src/fuzz_replay/chaos_injector.npk`, `tests/test_stateful_shrink_and_chaos.npk` | Injects simulated `npkvk_drv` GPU crashes, `npkpw_drv` audio restarts, and bounded arena pressure at arbitrary frame boundaries | `WP-TUI-05`, `WP-TUI-21` | `AT-TUI-18` |
+| **`WP-TUI-23`** | E | `.npkreplay` `QOI-Stream + LZ4` Failure Bundle & Reproducer Generator (`PORT-TUI-12`) | `src/fuzz_replay/qoi_lz4_replay_bundle.npk` | Packages `npkvideo` lossless `QOI+LZ4` screen recording + shrunk standalone `.npk` regression test + per-frame AT-SPI2 log | `WP-TUI-14`, `WP-TUI-21` | `AT-TUI-18`, `AT-TUI-20` |
+| **`WP-TUI-24`** | E | XSS/Injection-Safe `npkdocview` Visual Report & `AF_UNIX`-Only Watch Stream | `src/fuzz_replay/report_watch_stream.npk` | Strictly escapes all widget labels/AT-SPI2 strings; forbids LAN HTTP/WS listeners (`CVE-2026-114126`/`114125` immunity!) | `WP-TUI-23` | `AT-TUI-19` |
+| **`WP-TUI-25`** | F | Parallel `npktest-ui` CLI Runner, Shard Balancer & JUnit/JSON Summary | `src/bin/npktest_ui_cli.npk` | Multi-worker deterministic seed runner (`--update-goldens`, `--wcag=aa\|aaa`, `--backend=fb\|lavapipe\|dual`, `--seed=HEX`) | `WP-TUI-01..24` | `AT-TUI-20` |
+| **`WP-TUI-26`** | F | NIKOS & `npkprove` Formal Soundness Gate Across All 12 Ports | `scripts/verify_nikos_all.sh` | `SROA -> ikos-pp -> ikos-analyzer` `0` errors / `0` warnings across perceptual math, WCAG geometry, AT-SPI2 & shrinker | `WP-TUI-25` | `AT-TUI-21` |
+| **`WP-TUI-27`** | F | Cross-Distro Determinism & `64 MiB` `/dev/shm` Container Stress Suite | `tests/test_lavapipe_and_64m_shm_ci.npk` | Proves bit-identical `npkrender-fb` hashes across `-O0`/`-O2` and `0` `SIGBUS` under `mount -o size=64M /dev/shm` | `WP-TUI-26` | `AT-TUI-03`, `AT-TUI-05`, `AT-TUI-22` |
+| **`WP-TUI-28`** | F | Release Packaging, Authoring Guide & `run_headless_selftest_ci.sh` | `README.md`, `roadmap/MILESTONES.md`, `scripts/run_headless_selftest_ci.sh` | Complete `README.md`, `roadmap/MILESTONES.md`, and 1-command headless Linux CI gate | `WP-TUI-27` | `AT-TUI-22` |
 
 ## 5. Verbatim Live-Verified Phase-0 Seed (`src/seed/npktest_ui_seed.npk`)
 
