@@ -1,0 +1,135 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npktest-ui (shaglama/npktest-ui, Linux-only).
+mod:npktest_ui_seed;
+
+// Bit positions are `AtspiStateType` in at-spi2-core `atspi/atspi-constants.h`; all of these sit in word 0 of the 2-word state array.
+pub fixed uint32:ATSPI_BIT_INVALID    = 1u32;       // (1 << 0)  ATSPI_STATE_INVALID
+pub fixed uint32:ATSPI_BIT_ACTIVE     = 2u32;       // (1 << 1)  ATSPI_STATE_ACTIVE
+pub fixed uint32:ATSPI_BIT_DEFUNCT    = 64u32;      // (1 << 6)  ATSPI_STATE_DEFUNCT
+pub fixed uint32:ATSPI_BIT_ENABLED    = 256u32;     // (1 << 8)  ATSPI_STATE_ENABLED
+pub fixed uint32:ATSPI_BIT_FOCUSABLE  = 2048u32;    // (1 << 11) ATSPI_STATE_FOCUSABLE
+pub fixed uint32:ATSPI_BIT_FOCUSED    = 4096u32;    // (1 << 12) ATSPI_STATE_FOCUSED
+pub fixed uint32:ATSPI_BIT_SELECTABLE = 4194304u32; // (1 << 22) ATSPI_STATE_SELECTABLE
+
+// 1. Integer-Scaled Kotsarenko & Ramos (2010) / pixelmatch YIQ NTSC Perceptual Color Delta.
+// Computes scaled perceptual squared distance for sRGB bytes in [0, 255] with zero floats!
+pub func:yiq_perceptual_delta_scaled = int64(uint8:r1, uint8:g1, uint8:b1, uint8:r2, uint8:g2, uint8:b2) pure never fails {
+    int64:dr = (r1 => int64) - (r2 => int64);
+    int64:dg = (g1 => int64) - (g2 => int64);
+    int64:db = (b1 => int64) - (b2 => int64);
+
+    // pixelmatch 7.2.0's matrix scaled by 10^6 (max |y_k| <= 255,000,000, so each square stays below 6.6e16)
+    int64:yk = (dr * 298895i64) + (dg * 586622i64) + (db * 114482i64);
+    int64:ik = (dr * 595978i64) - (dg * 274176i64) - (db * 321802i64);
+    int64:qk = (dr * 211470i64) - (dg * 522617i64) + (db * 311147i64);
+
+    int64:y2 = (yk * yk) / 1000000i64;
+    int64:i2 = (ik * ik) / 1000000i64;
+    int64:q2 = (qk * qk) / 1000000i64;
+
+    // Weights 0.5053, 0.2990, 0.1957 scaled by 10^4; the rounded division returns pixelmatch's float64 value to within 1 (max ~35,215)
+    pass (((y2 * 5053i64) + (i2 * 2990i64) + (q2 * 1957i64) + 5000000000i64) / 10000000000i64);
+};
+
+// 2. WCAG 2.2 Level AA SC 2.5.8 Target Size (Minimum): >= 24x24 logical px, OR the spacing exception: a 24px-diameter circle
+// centred on the undersized target must not intersect another target, nor the same circle of another undersized target.
+// Sizes and centre deltas are physical pixels for ONE neighbour (call once per nearby target); with no neighbour, skip the call.
+// `dpi_scale_q8` is HiDPI scale in Q8 (`256` == 1.0x, `384` == 1.5x, `512` == 2.0x).
+pub func:clamp_px_q0 = int64(int64:v) pure never fails {
+    int64:a = is (v < (0i64 - 65536i64)) : 65536i64 : (is (v < 0i64) : (0i64 - v) : v);
+    pass (is (a > 65536i64) : 65536i64 : a);
+};
+
+pub func:wcag22_sc258_target_ok = bool(int64:w_px, int64:h_px, int64:center_dx_px, int64:center_dy_px, int64:nb_w_px, int64:nb_h_px, int64:dpi_scale_q8) pure never fails {
+    if ((w_px <= 0i64) || (h_px <= 0i64) || (nb_w_px <= 0i64) || (nb_h_px <= 0i64)) { pass false; }
+    int64:w = raw clamp_px_q0(w_px);
+    int64:h = raw clamp_px_q0(h_px);
+    int64:nw = raw clamp_px_q0(nb_w_px);
+    int64:nh = raw clamp_px_q0(nb_h_px);
+    int64:dx = raw clamp_px_q0(center_dx_px);
+    int64:dy = raw clamp_px_q0(center_dy_px);
+    int64:sc = is (dpi_scale_q8 < 128i64) : 128i64 : (is (dpi_scale_q8 > 1024i64) : 1024i64 : dpi_scale_q8);
+    int64:min_edge_q8 = 24i64 * sc;
+    if (((w * 256i64) >= min_edge_q8) && ((h * 256i64) >= min_edge_q8)) {
+        pass true;
+    }
+    int64:req_sq_q16 = min_edge_q8 * min_edge_q8;
+    // Circle vs neighbour rectangle, in doubled pixels so half-sizes stay integral: 2 * radius == 24 logical px.
+    int64:gx2_raw = (2i64 * dx) - nw;
+    int64:gy2_raw = (2i64 * dy) - nh;
+    int64:gx2 = is (gx2_raw < 0i64) : 0i64 : gx2_raw;
+    int64:gy2 = is (gy2_raw < 0i64) : 0i64 : gy2_raw;
+    if ((((gx2 * gx2) + (gy2 * gy2)) * 65536i64) < req_sq_q16) { pass false; }
+    // An undersized neighbour has a 24px circle of its own: centres must be at least two radii (24 logical px) apart.
+    if (((nw * 256i64) < min_edge_q8) || ((nh * 256i64) < min_edge_q8)) {
+        pass ((((dx * dx) + (dy * dy)) * 65536i64) >= req_sq_q16);
+    }
+    pass true;
+};
+
+// 3. Linux AT-SPI2 (`org.a11y.atspi.Cache`) Per-Frame Accessibility Node Auditor.
+pub func:atspi_node_invariants_ok = bool(uint32:state_bits, bool:is_interactive, int64:name_bytes) pure never fails {
+    // Live nodes must never expose INVALID or DEFUNCT
+    if ((state_bits & (ATSPI_BIT_INVALID | ATSPI_BIT_DEFUNCT)) != 0u32) { pass false; }
+    // FOCUSED implies FOCUSABLE
+    if (((state_bits & ATSPI_BIT_FOCUSED) != 0u32) && ((state_bits & ATSPI_BIT_FOCUSABLE) == 0u32)) { pass false; }
+    // Per at-spi2-core spec: ACTIVE must NOT be set on FOCUSABLE or SELECTABLE widgets!
+    if (((state_bits & ATSPI_BIT_ACTIVE) != 0u32) && ((state_bits & (ATSPI_BIT_FOCUSABLE | ATSPI_BIT_SELECTABLE)) != 0u32)) { pass false; }
+    // Interactive controls must expose a non-empty accessible Name
+    if (is_interactive && (name_bytes < 1i64)) { pass false; }
+    pass true;
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    // 1. Identical pixels -> 0; 1-LSB rounding -> <= 2; Cyan (0,255,255) vs Red (255,0,0) -> max ~35,215 (> 352 threshold@0.1)
+    if ((raw yiq_perceptual_delta_scaled(40u8, 120u8, 200u8, 40u8, 120u8, 200u8)) != 0i64) { pass 1i32; }
+    if ((raw yiq_perceptual_delta_scaled(128u8, 128u8, 128u8, 128u8, 129u8, 128u8)) > 2i64) { pass 2i32; }
+    if ((raw yiq_perceptual_delta_scaled(0u8, 255u8, 255u8, 255u8, 0u8, 0u8)) < 35000i64) { pass 3i32; }
+    // Blue vs near-yellow: float64 gives 32410.3
+    int64:by = raw yiq_perceptual_delta_scaled(0u8, 0u8, 255u8, 254u8, 255u8, 0u8);
+    if ((by < 32409i64) || (by > 32411i64)) { pass 14i32; }
+
+    // 2. WCAG 2.2 SC 2.5.8: 20x20 button @ 1.0x (256) with 4px gap (center dx=24) PASSES; with 0px gap (dx=20) FAILS!
+    if (!(raw wcag22_sc258_target_ok(20i64, 20i64, 24i64, 0i64, 20i64, 20i64, 256i64))) { pass 4i32; }
+    if (raw wcag22_sc258_target_ok(20i64, 20i64, 20i64, 0i64, 20i64, 20i64, 256i64)) { pass 5i32; }
+    // A wide neighbour 1px away fails although its centre is 61px off (2px away is exactly tangent and passes); huge arguments answer instead of overflowing
+    if (raw wcag22_sc258_target_ok(20i64, 20i64, 61i64, 0i64, 100i64, 40i64, 256i64)) { pass 9i32; }
+    if (!(raw wcag22_sc258_target_ok(20i64, 20i64, 62i64, 0i64, 100i64, 40i64, 256i64))) { pass 13i32; }
+    if (!(raw wcag22_sc258_target_ok(9223372036854775807i64, 9223372036854775807i64, 0i64 - 9223372036854775807i64, 0i64, 20i64, 20i64, 256i64))) { pass 10i32; }
+
+    // 3. AT-SPI2: ENABLED|FOCUSABLE|FOCUSED (256|2048|4096 = 6400u32) named button passes; unnamed or FOCUSED-without-FOCUSABLE fails
+    if (!(raw atspi_node_invariants_ok(6400u32, true, 12i64))) { pass 6i32; }
+    if (raw atspi_node_invariants_ok(6400u32, true, 0i64)) { pass 7i32; }
+    if (raw atspi_node_invariants_ok(4096u32, true, 12i64)) { pass 8i32; }
+    // DEFUNCT (1 << 6) and ACTIVE-on-FOCUSABLE (2|2048) both fail
+    if (raw atspi_node_invariants_ok(6464u32, true, 12i64)) { pass 11i32; }
+    if (raw atspi_node_invariants_ok(2050u32, true, 12i64)) { pass 12i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
