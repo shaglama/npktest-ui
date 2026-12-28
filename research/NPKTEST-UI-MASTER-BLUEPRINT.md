@@ -3,7 +3,7 @@ Date: 2026-12-27
 Project: `npktest-ui` (Linux-Native Compositor-Free UI Test Harness, `FakeAsync` Virtual-Clock Driver, Tile-Hashed YIQ/OKLab + Vyšniauskas Anti-Aliasing Golden Differ, WCAG 2.2 / AT-SPI2 Auditor & Stateful `QOI+LZ4` Trace Shrinker in Nitpick)
 Target Repository: `https://github.com/shaglama/npktest-ui` (initial commit `8aabfed741bb6eaa07a17d0a8b3d48b8b918e503`, `Apache-2.0`)
 Platform Scope: **100% Linux-Focused** (Zero Windows UIA or macOS NSAccessibility shims; compositor-free `npkrender-fb` + Mesa `lavapipe` offscreen `VkImage` readback + AT-SPI2 node rules on the toolkit's access tree, with no bus connection)
-Companion Repositories: `npkgui` (`80aed38`), `npkrender-gui` (`c3dab1e`), `npkrender-fb` (`c6fadab`), `npkrender-gpu` and `npkvulkan` (`8c9b515`) (both through `npkrender-gui`), `npkbus` (`b0e6b5c`), `npkimg` (`91ed846`), `npkcompress` (`e934f11`). Consumers, not dependencies (section 2.3): `npkterm` (`35ef4e3`), `npkvideo` (`bcd6a8d`), `npkdocview` (`44b2d8c`), `npkforge` (`9c67a7e`)
+Companion Repositories: `npkgui` (`80aed38`), `npkrender-scene` (`c3dab1e`), `npkrender-fb` (`c6fadab`), `npkrender-gpu` and `npkvulkan` (`8c9b515`) (both through `npkrender-scene`), `npkbus` (`b0e6b5c`), `npkimg` (`91ed846`), `npkcompress` (`e934f11`). Consumers, not dependencies (section 2.3): `npkterm` (`35ef4e3`), `npkvideo` (`bcd6a8d`), `npkdocview` (`44b2d8c`), `npkforge` (`9c67a7e`)
 Mandate: `safety > correctness > performance > all else` (`100% --extra-picky=no-wildx`, zero `sleep()` flakiness, zero host `fontconfig` drift, zero `/dev/shm` `64 MiB` Docker `SIGBUS` traps, WCAG 2.2 AA/AAA + AT-SPI2 per-frame assertions, Z3/`npkprove` + NIKOS `SAFE`)
 
 # `npktest-ui` Master Architecture & Parallel Implementation Blueprint
@@ -65,7 +65,7 @@ Traditional GUI test suites fail in production CI for four recurring practitione
 
 ### 2.3 Dependencies, Layering and Build Order
 
-`npktest-ui` imports `npkgui`, `npkrender-gui`, `npkrender-fb`, `npkimg`, `npkcompress` and, from `npkbus`, only the pure AT-SPI numbering and node types of `PORT-BUS-09`. It opens no bus connection. `npkrender-gpu` and `npkvulkan` are built before it and linked through `npkrender-gui`, and the harness calls neither: the driver's path, environment and deadlines go in `RendererDesc.gpu`, the helper's process id comes from `renderer_gpu_helper_pid`, and the painted commands with their node ids are read through `renderer_scene_view` (all `PORT-RGUI-11`). It does not import `npkvideo`, `npkdocview`, `npkterm` or `npkaudio`:
+`npktest-ui` imports `npkgui`, `npkrender-scene`, `npkrender-fb`, `npkimg`, `npkcompress` and, from `npkbus`, only the pure AT-SPI numbering and node types of `PORT-BUS-09`. It opens no bus connection. `npkrender-gpu` and `npkvulkan` are built before it and linked through `npkrender-scene`, and the harness calls neither: the driver's path, environment and deadlines go in `RendererDesc.gpu`, the helper's process id comes from `renderer_gpu_helper_pid`, and the painted commands with their node ids are read through `renderer_scene_view` (all `PORT-RGUI-11`). It does not import `npkvideo`, `npkdocview`, `npkterm` or `npkaudio`:
 
 - The failure report is escaped Markdown text plus PNG files. Any Markdown viewer shows it, including `npkdocview` through the F4 bridge; writing it needs no document engine.
 - Replay frames are QOI images (`npkimg`, `PORT-IMG-05`) in LZ4 frames (`npkcompress`, `PORT-CMP-10`). No video container is involved (section 2.7).
@@ -85,7 +85,7 @@ The harness owns one number, `VirtualClock.now_us`, starting at `0`. Under test 
 | Tasks | `npkgui`: a single-threaded mode that runs ready tasks until none can run | runs it after every timer batch |
 | Frame time seen by widgets | `npkgui`: the frame context carries the time; widgets have no other source | frame `k` is at `k * 1,000,000 / refresh_hz` (integer division from the index, so no drift accumulates) |
 | Desktop-bus deadlines | `npkbus`: every entry point takes `now_ns` (its section 2.4) | passes `now_us * 1000` |
-| Renderer | `npkrender-gui`, `npkrender-fb`: a frame's pixels do not depend on time or on thread count | renders with one FB thread |
+| Renderer | `npkrender-scene`, `npkrender-fb`: a frame's pixels do not depend on time or on thread count | renders with one FB thread |
 | Vulkan helper process | `npkvulkan`: replies arrive in real time | waits for the reply without advancing `now_us`; a real-time watchdog in the runner bounds the wait |
 | Terminal, audio, video widgets (tested in their own repositories) | `npkterm`: scripted PTY bytes and the `DECSET 2026` watchdog on frame time; `npkaudio`: `OfflineAudioSink` advanced by explicit calls; `npkvideo`: `VideoTick` filled by the caller, software decoder, `video_worker_step` | their tests pass `clock_now_us(harness)` |
 
@@ -178,7 +178,7 @@ Aligning directly with `LICENSE`, `README.md`, `research/`, `roadmap/`, and `src
 npktest-ui/
 ├── LICENSE                                  # Existing Apache-2.0
 ├── README.md                                # Headless Linux UI harness, perceptual diff, WCAG 2.2 & QOI+LZ4 shrinking guide
-├── nitpick.toml                             # Pure Nitpick (--extra-picky=no-wildx); imports npkgui, npkrender-gui, npkrender-fb, npkbus (types only), npkimg, npkcompress; npkrender-gpu and npkvulkan come with npkrender-gui
+├── nitpick.toml                             # Pure Nitpick (--extra-picky=no-wildx); imports npkgui, npkrender-scene, npkrender-fb, npkbus (types only), npkimg, npkcompress; npkrender-gpu and npkvulkan come with npkrender-scene
 ├── assets/
 │   └── fonts/                               # Test-only OFL/Apache faces beyond npkgui's bundled set + MANIFEST.tsv (section 2.6)
 ├── goldens/                                 # WP-TUI-14: self-test goldens (FB frames) + MANIFEST.tsv; .pending/ is never committed

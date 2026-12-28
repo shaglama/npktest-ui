@@ -30,9 +30,9 @@ lld-flags     = ["-static"]
 # EMPTY ON PURPOSE. The compiler parses this table but resolves nothing from it yet, and its form is `{ path, version }`,
 # never a git URL (BUILD_REFERENCE.md section 1). This package depends on, and must be built after:
 #   npkgui
-#   npkrender-gui
+#   npkrender-scene
 #   npkrender-fb
-#   npkrender-gpu and npkvulkan (linked through npkrender-gui; no function of either is called from here)
+#   npkrender-gpu and npkvulkan (linked through npkrender-scene; no function of either is called from here)
 #   npkbus      (the AT-SPI numbering and node types of PORT-BUS-09 only; no bus connection)
 #   npkimg
 #   npkcompress (LZ4 frame and XXH64, for .npkreplay and the golden manifest)
