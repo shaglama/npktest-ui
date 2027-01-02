@@ -1,0 +1,102 @@
+mod:tui21_proofs;
+
+// What NIKOS proves, for any bytes and any numbers: that no memory outside of what there is is read or written, that nothing is divided by zero, and that no number wraps around where it mustn't.
+use "../src/a11y_audit/contrast.npk".*;
+use "../src/a11y_audit/targets.npk".*;
+use "../src/contracts/test_types.npk".{Profile};
+use "../src/fuzz_replay/random.npk".*;
+use "../src/fuzz_replay/replay_format.npk".{Cursor, take_variable};
+use "../src/perceptual/frame_diff.npk".*;
+use "../src/store/confined.npk".{is_inner_name};
+use "../src/store/words.npk".*;
+use "./veil.npk".*;
+
+func:any_byte = uint8() never fails { pass (raw veil_int(0i64, 0i64, 255i64)) =>! uint8; };
+func:any_colour = uint32() never fails { pass (raw veil_any(0i64)) =>! uint32; };
+pub func:proof_distance = int32() never fails {
+    int64:d = raw yiq_perceptual_delta_scaled(raw any_byte(), raw any_byte(), raw any_byte(), raw any_byte(), raw any_byte(), raw any_byte());
+    if (d == 40000i64) { pass 1i32; }
+    pass 0i32;
+};
+// Two pictures with any pixels. They are less than a tile, for NIKOS keeps what it knows about each byte
+pub func:proof_pictures = int32() never fails {
+    uint8[960]:a = [];
+    uint8[960]:b = [];
+    uint8[240]:marks = [];
+    drop veil_bytes(a[0i64...960i64]);
+    drop veil_bytes(b[0i64...960i64]);
+    DiffVerdict:v = raw diff_marked(a[0i64...960i64], b[0i64...960i64], 20i64, 12i64, raw tolerance_of(Profile.CrossBackend), marks[0i64...240i64]);
+    if (v.same && (v.wrong == 241i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_contrast = int32() never fails {
+    int64:r = raw ratio_of(raw any_colour(), raw any_colour());
+    uint32:c = raw laid_over(raw any_colour(), raw any_colour(), raw veil_int(0i64, 0i64, 255i64));
+    bool:large = raw is_large_text(raw veil_int(0i64, 0i64, 1048576i64), raw veil_int(400i64, 1i64, 1000i64));
+    if ((r == 1i64) && (c == 2u32) && ((raw needed_for(large, true)) == 3i64)) { pass 1i32; }
+    pass 0i32;
+};
+func:any_area = HitArea() never fails { pass HitArea{ x: raw veil_any(0i64), y: raw veil_any(0i64), w: raw veil_any(0i64), h: raw veil_any(0i64) }; };
+pub func:proof_targets = int32() never fails {
+    HitArea:a = raw any_area();
+    HitArea:b = raw any_area();
+    bool:far = raw keeps_distance(a, b);
+    bool:large = raw is_large_enough(a, LARGE_TARGET);
+    bool:ring = raw is_ring_enough(raw veil_any(0i64), raw veil_any(0i64), raw veil_any(0i64), raw veil_any(0i64));
+    bool:flush = raw is_flush_ring(raw veil_any(0i64), raw veil_any(0i64), raw veil_any(0i64), raw veil_any(0i64));
+    if (far && large && ring && flush && (a.w == 7i64)) { pass 1i32; }
+    pass 0i32;
+};
+// A list of golden pictures, a command line and a name are what somebody has written
+pub func:proof_words = int32() never fails {
+    uint8[40]:b = [];
+    drop veil_bytes(b[0i64...40i64]);
+    int64:n = raw veil_int(0i64, 0i64, 40i64);
+    int64:from = raw veil_int(0i64, 0i64, 40i64);
+    Number:q = raw number_of(b[0i64...n]);
+    HexNumber:h = raw number_of_hex(b[0i64...n]);
+    Span:s = raw column_of(b[0i64...n], raw veil_int(0i64, 0i64, 9i64));
+    int64:stop = raw line_stop(b[0i64...40i64], from);
+    bool:inner = raw is_inner_name(b[0i64...n]);
+    int64:o = raw order_of(b[0i64...n], b[0i64...from]);
+    if (q.good && h.good && inner && (s.from == s.to) && (stop == 3i64) && (o == 0i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_patterns = int32() never fails {
+    uint8[24]:b = [];
+    uint8[24]:p = [];
+    drop veil_bytes(b[0i64...24i64]);
+    drop veil_bytes(p[0i64...24i64]);
+    bool:like = raw is_like(b[0i64...(raw veil_int(0i64, 0i64, 24i64))], p[0i64...(raw veil_int(0i64, 0i64, 24i64))]);
+    if (like && (b[0i64] == 9u8)) { pass 1i32; }
+    pass 0i32;
+};
+// The numbers of an .npkreplay, from any bytes
+pub func:proof_numbers = int32() never fails {
+    uint8[32]:b = [];
+    drop veil_bytes(b[0i64...32i64]);
+    Cursor:c = Cursor{ at: 0i64, bad: false };
+    int64:i = 0i64;
+    int64:sum = 0i64;
+    while (i < 12i64) decreases (12i64 - i) { sum = sum ^ (raw take_variable(b[0i64...32i64], @c)); i = i + 1i64; }
+    if (c.bad && (sum == 5i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_random = int32() never fails {
+    Random:r = raw random((raw veil_any(1i64)) =>! uint64);
+    int64:a = raw below(@r, raw veil_any(5i64));
+    int64:b = raw between(@r, raw veil_int(0i64, 0i64, 1000i64), raw veil_int(5i64, 0i64, 1000i64));
+    if ((a == -1i64) && (b == 77i64)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:_~args) {
+    int32:bad = (raw proof_distance()) + (raw proof_pictures()) + (raw proof_contrast()) + (raw proof_targets()) + (raw proof_words()) + (raw proof_patterns()) + (raw proof_numbers()) + (raw proof_random());
+    exit bad;
+};
+func:failsafe = int32(Error:e) { 
+    pick (e) {
+        (OutOfBounds, IntOverflow, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak) { exit 90i32; },
+        (*) { exit 99i32; }
+    }
+};

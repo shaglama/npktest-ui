@@ -1,0 +1,1 @@
+Made by tests/tui11_corpus.py --write: `fb` is npkrender-fb, `gpu` npkrender-gpu on lavapipe of Mesa 26.2.4-1ubuntu1~26.04.1.

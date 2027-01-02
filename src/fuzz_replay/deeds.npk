@@ -1,0 +1,110 @@
+mod:deeds;
+
+// What somebody could do next, picked at random from what is in the window: most of it with things that are there, and some of it anywhere. Each deed is whole. Whatever goes down comes up, and an input method ends what it has begun.
+use "../../../npkgui/src/app/program.npk".{Program};
+use "../../../npkgui/src/ui/events.npk".*;
+use "../../../npkgui/src/ui/theme.npk".{ThemeKind};
+use "../../../npkgui/src/ui/ui.npk".{Ui, OFF, CLICKS, DRAGS, FOCUSES};
+use "../contracts/test_types.npk".*;
+use "../harness/work.npk".{has_work, work_step};
+use "../harness/pump.npk".{pass_time};
+use "../harness/steps.npk".*;
+use "../harness/tester.npk".*;
+use "../locators/find.npk".{can_be_seen};
+use "../locators/input.npk".*;
+use "../store/words.npk".{owned};
+use "./random.npk".*;
+
+fixed int64[22]:KEYS = [KEY_TAB, KEY_TAB, KEY_TAB, KEY_ENTER, KEY_ENTER, KEY_SPACE, KEY_ESCAPE, KEY_ESCAPE, KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_UP, KEY_DOWN, KEY_HOME, KEY_END, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_BACKSPACE, KEY_BACKSPACE, KEY_DELETE, KEY_MENU];
+// Letters for which the toolkit has a meaning with Ctrl: all, copy, cut, paste, back, forth, find
+fixed int64[8]:WITH_CTRL = [97i64, 99i64, 120i64, 118i64, 122i64, 121i64, 102i64, 97i64];
+// Pieces of text that are written in different ways: with marks, from the right to the left, of several characters that are one sign, wide ones
+fixed string[14]:PIECES = ["a", "b", " ", "1", ",", "Hello", "\n", "é", "é", "אב", "مر", "漢", "👩‍👩‍👧", "🇩🇪"];
+fixed string[4]:COMPOSED = ["に", "にほ", "ni", "日本"];
+fixed int64[6]:SCALES = [120i64, 150i64, 180i64, 240i64, 90i64, 360i64];
+
+pub func:somewhere = Spot(Tester->:t, Random->:r) never fails {
+    int64:x = raw below(r, is (t.ui.width > 64i64) : t.ui.width : 64i64);
+    int64:y = raw below(r, is (t.ui.height > 64i64) : t.ui.height : 64i64);
+    pass (raw spot(t, x, y));
+};
+// The middle of something that can be used and seen, or any place when there is nothing
+func:on_a_thing = Spot(Tester->:t, Random->:r, int64:flags) never fails {
+    int64:chosen = -1i64;
+    int64:met = 0i64;
+    int64:i = 0i64;
+    while (i < t.ui.nodes.count) decreases (t.ui.nodes.count - i) {
+        if (((t.ui.nodes[i].flags & flags) != 0i64) && ((t.ui.nodes[i].flags & OFF) == 0i64)) {
+            if (raw can_be_seen(@t.ui, i)) { met = met + 1i64; if ((raw below(r, met)) == 0i64) { chosen = i; } }
+        }
+        i = i + 1i64;
+    }
+    if (chosen < 0i64) { pass (raw somewhere(t, r)); }
+    pass (raw middle_of(t, chosen));
+};
+func:modifiers = int64(Random->:r) never fails { int64:n = raw below(r, 8i64); pass is (n == 0i64) : MOD_CTRL : (is (n <= 2i64) : MOD_SHIFT : (is (n == 3i64) : MOD_CTRL | MOD_SHIFT : (is (n == 4i64) : MOD_ALT : 0i64))); };
+func:some_text = string(Random->:r, int64:most) never fails {
+    string:s = "";
+    int64:n = raw between(r, 1i64, most);
+    while (n > 0i64) decreases n { n = n - 1i64; s = string_concat(s, PIECES[raw below(r, 14i64)]); }
+    pass move(s);
+};
+func:press_some_key<P: Program> = NIL(Tester->:t, P->:p, Random->:r) never fails {
+    KeyChord:c = KeyChord{ key: KEYS[raw below(r, 22i64)], mods: raw modifiers(r) };
+    if ((raw below(r, 5i64)) == 0i64) { c.key = WITH_CTRL[raw below(r, 8i64)]; c.mods = MOD_CTRL; }
+    // Space writes one where there is something to write in, as on a keyboard
+    if ((c.key == KEY_SPACE) && (c.mods == 0i64)) { drop type_in(t, p, " "); pass NIL; }
+    drop press_chord(t, p, c);
+    pass NIL;
+};
+func:compose_some<P: Program> = NIL(Tester->:t, P->:p, Random->:r) never fails {
+    int64:n = raw between(r, 1i64, 3i64);
+    while (n > 0i64) decreases n { n = n - 1i64; string:s = string_concat(COMPOSED[raw below(r, 4i64)], ""); drop compose(t, p, s, string_bytes(s).len); }
+    if ((raw below(r, 3i64)) == 0i64) { drop give_up_composing(t, p); } else { drop commit(t, p, COMPOSED[raw below(r, 4i64)]); }
+    pass NIL;
+};
+func:use_finger<P: Program> = NIL(Tester->:t, P->:p, Random->:r) never fails {
+    drop finger_down(t, p, raw on_a_thing(t, r, CLICKS | FOCUSES));
+    int64:n = raw below(r, 4i64);
+    while (n > 0i64) decreases n { n = n - 1i64; drop finger_to(t, p, raw somewhere(t, r)); }
+    drop finger_up(t, p);
+    pass NIL;
+};
+func:change_window<P: Program> = NIL(Tester->:t, P->:p, Random->:r) never fails {
+    int64:n = raw below(r, 8i64);
+    // Nothing smaller than what the rule for reflow (1.4.10) names: below it a program may lose things
+    if (n <= 3i64) { int64:w = raw between(r, 320i64, 1200i64); int64:h = raw between(r, 256i64, 900i64); drop resize(t, p, w, h); }
+    else if (n == 4i64) { drop set_scale(t, p, SCALES[raw below(r, 6i64)]); }
+    else if (n == 5i64) { int64:k = raw below(r, 3i64); drop set_theme(t, p, is (k == 0i64) : ThemeKind.Dark : (is (k == 1i64) : ThemeKind.Light : ThemeKind.Contrast)); }
+    else if (n == 6i64) { drop window_focus(t, p, false); drop window_focus(t, p, true); }
+    else { drop pointer_leaves(t, p); }
+    pass NIL;
+};
+func:do_one<P: Program> = NIL(Tester->:t, P->:p, Random->:r, int64:n) never fails {
+    // Every sixth click is one with Shift or Ctrl
+    if (n < 39i64) { int64:k = raw below(r, 12i64); drop hold_mods(t, is (k == 0i64) : MOD_SHIFT : (is (k == 1i64) : MOD_CTRL : 0i64)); }
+    if (n < 30i64) { drop click_at(t, p, raw on_a_thing(t, r, CLICKS | FOCUSES), BUTTON_LEFT); }
+    else if (n < 34i64) { drop click_at(t, p, raw somewhere(t, r), BUTTON_LEFT); }
+    else if (n < 37i64) { drop click_at(t, p, raw on_a_thing(t, r, CLICKS | FOCUSES), BUTTON_RIGHT); }
+    else if (n < 39i64) { drop click_at(t, p, raw somewhere(t, r), BUTTON_MIDDLE); }
+    else if (n < 42i64) { drop move_to(t, p, raw on_a_thing(t, r, CLICKS | FOCUSES)); }
+    else if (n < 60i64) { drop press_some_key(t, p, r); }
+    else if (n < 70i64) { string:s = raw some_text(r, 4i64); drop type_in(t, p, s); }
+    else if (n < 73i64) { drop compose_some(t, p, r); }
+    else if (n < 79i64) { Spot:a = raw on_a_thing(t, r, DRAGS | CLICKS); Spot:b = raw somewhere(t, r); int64:moves = raw between(r, 1i64, 6i64); drop drag_from(t, p, a, b, moves); }
+    else if (n < 84i64) { Spot:s = raw somewhere(t, r); int64:dx = raw between(r, -60i64, 60i64); int64:dy = raw between(r, -400i64, 400i64); drop wheel_at(t, p, s, dx, dy, 0i64); }
+    else if (n < 87i64) { drop use_finger(t, p, r); }
+    else if (n < 89i64) { string:s = raw some_text(r, 8i64); drop fill_clipboard(t, p, s); }
+    else { drop change_window(t, p, r); }
+    drop hold_mods(t, 0i64);
+    pass NIL;
+};
+// One deed. About every sixth is that time passes, from a single frame to a second
+pub async func:do_something<P: Program> = NIL(Tester->:t, P->:p, Random->:r) {
+    int64:n = raw below(r, 112i64);
+    if (n < 94i64) { drop do_one(t, p, r, n); pass NIL; }
+    if (raw has_work(p)) { if ((raw below(r, 2i64)) == 0i64) { relay (await work_step(t, p)); pass NIL; } }
+    int64:us = is (n < 100i64) : 16667i64 : raw between(r, 1000i64, is (n < 108i64) : 200000i64 : 1000000i64);
+    relay (await pass_time(t, p, us, false));
+    pass NIL;
+};

@@ -1,0 +1,67 @@
+mod:counter_test;
+
+// A small program, and a suite that tries it: what it does, whether everybody can use it, and whether random use finds something wrong. Build it with `scripts/build.sh -o build examples/counter_test.npk`, and run build/counter_test.O2.
+use "../../npkgui/src/api/npkgui_api.npk".*;
+use "../src/api/npktest_ui_api.npk".*;
+
+struct:Counter = { int64:n; };
+impl:Counter:Program = {
+    func:view = NIL(Counter->:self, Ui->:ui) never fails {
+        drop title_bar(ui, "Counter", raw frame_of(ui));
+        discard(raw scroll_area(ui, 16i64, 24i64));
+            drop heading(ui, `&{self.n}`, 1i64);
+            drop row(ui, 8i64);
+                if (raw main_button(ui, "One more")) { self.n = self.n + 1i64; }
+                if (raw button_if(ui, "From the beginning", self.n != 0i64)) { self.n = 0i64; }
+            drop close_box(ui);
+        drop close_box(ui);
+        pass NIL;
+    };
+};
+// For random use: how the program begins, and what always has to be so
+impl:Counter:Model = {
+    func:start_over = NIL(Counter->:self) never fails { self.n = 0i64; pass NIL; };
+    func:check = NIL(Counter->:self, Tester->:t) never fails { if (self.n < 0i64) { drop blame(t, "counts", "it counts to less than nothing"); } pass NIL; };
+};
+
+struct:CounterTests = { int64:none; };
+impl:CounterTests:Suite = {
+    func:name = string(CounterTests->:self) never fails { pass "counter"; };
+    func:tests = string(CounterTests->:self) never fails { pass "counts\nas a scenario\neverybody can use it\nrandom use"; };
+    async func:run = NIL(CounterTests->:self, Tester->:t, string:test) {
+        Counter:c = Counter{ n: 0i64 };
+        drop begin(t, @c);
+        if (raw is_test(test, "counts")) {
+            relay expect_usable(t, raw by_role(Role.Button, "From the beginning"), false);
+            relay click(t, @c, raw by_role(Role.Button, "One more"));
+            relay press(t, @c, "Space");                                    // the button has the keyboard now
+            relay expect_there(t, raw by_role(Role.Heading, "2"));
+            relay (await settle(t, @c));                                    // until nothing moves any more
+        }
+        if (raw is_test(test, "as a scenario")) {
+            relay (await run_scenario(t, @c, "click button \"One more\"\nexpect heading \"1\"\nkey Tab\nkey Enter\nexpect heading \"0\"\nexpect unusable button \"From the beginning\""));
+        }
+        if (raw is_test(test, "everybody can use it")) { relay (await audit(t, @c)); }
+        if (raw is_test(test, "random use")) { relay (await fuzz(t, @c, 500i64)); }
+        pass NIL;
+    };
+};
+async func:main = int32(cstring[]:args) {
+    CounterTests:tests = CounterTests{ none: 0i64 };
+    Result<int32>:code = await run_suite(@tests, args);
+    if (code.is_error) { exit 1i32; }
+    exit code.value;
+};
+// What nobody has expected ends the process of one test, and the runner says that it has crashed
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ETuiExpected, ETuiNotFound, ETuiAmbiguous, ETuiCovered, ETuiClockRange, ETuiSettleTimeout, ETuiTaskRunaway, ETuiViolation, ETuiWaiver, ETuiGoldenMismatch, ETuiGoldenMissing, ETuiPath, ETuiFontSetMismatch, ETuiScenario, ETuiRenderer, ETuiReplayDamaged, ETuiReplayVersion, ETuiReplayDiverged, ETuiSkipped) { exit 70i32; },
+        (EShdKernelSpan, CastRange) { exit 89i32; },
+        (OutOfBounds, IntOverflow, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak, DriverLeak) { exit 90i32; },
+        (ShapeStaleHandle, ShapeBadRange, ShapeNoSlot, ShapeBadFont, ShapeTooLarge, BidiParaTooLong, BidiNoSlot, BidiStaleHandle, BidiBadRange) { exit 91i32; },
+        (EGpuUnsupported, EGpuLost, EGpuRefused, EGpuOutOfMemory, EVkUnsupported, EVkDeviceLost, EVkOutOfMemory, EVkFailed, EVkContextLost, EVkBadUse, EVkBadPipeline) { exit 92i32; },
+        (EDriverSpawn, EDriverFault, EDriverDeadline, EDriverProtocol, EDriverError, EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap, BadPath, DeadlineExceeded) { exit 93i32; },
+        (EBusAddress, EBusAddressTooLong, EBusBadUse, EBusDisconnected, EBusNoBus, EBusPortalUnavailable, EBusSendQueueFull, EBusTooManyPending, EBusTooManyRules, EProcArgs, EProcSpawn, EProcDeadline, EProcWait) { exit 94i32; },
+        (*) { exit 99i32; }
+    }
+};

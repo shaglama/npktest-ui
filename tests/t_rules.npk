@@ -1,0 +1,163 @@
+mod:t_rules;
+
+// The rules of accessibility: gates 13 to 16. Each one has a window that keeps it, and one that doesn't.
+use "../../npkgui/src/api/npkgui_api.npk".*;
+use "../src/api/npktest_ui_api.npk".*;
+use "./room.npk".*;
+use "./told.npk".*;
+
+pub fixed string:RULES_TESTS = "rules: targets\nrules: contrast\nrules: focus is seen\nrules: focus is covered\nrules: names\nrules: keyboard\nrules: waivers";
+// Fails with `part` among what is said, or doesn't when `part` is ""
+func:judge = NIL(Tester->:t, bool:failed, string:part, string:what) {
+    if (string_bytes(part).len == 0i64) { if (failed) { string:said = raw text_of(t.said[0i64...t.said.count]); drop forget_trouble(t); relay expect(t, false, `&{what} should be let through, and "&{said}" was said`); } pass NIL; }
+    relay expect(t, failed, `&{what} should be found, and wasn't`);
+    relay was_blamed(t, failed, part);
+    pass NIL;
+};
+async func:targets_case = NIL(Tester->:t, WcagLevel:level, int64:a, int64:gap, int64:c, int64:d, string:part) {
+    t.config.level = level;
+    Room:r = raw room(TARGETS);
+    r.a = a; r.b = gap; r.c = c; r.d = d;
+    drop begin(t, @r);
+    Result<NIL>:e = await pump(t, @r);
+    if (e.is_error) { relay expect(t, e.err == ETuiViolation, "a broken rule is ETuiViolation"); }
+    relay judge(t, e.is_error, part, `&{a} x &{a}, &{gap} away from &{c} x &{d},`);
+    drop r.ends();
+    pass NIL;
+};
+async func:targets = NIL(Tester->:t) {
+    relay (await targets_case(t, WcagLevel.AA, 20i64, 4i64, 20i64, 20i64, ""));
+    relay (await targets_case(t, WcagLevel.AA, 20i64, 3i64, 20i64, 20i64, "target-size (2.5.8): button \"Small\""));
+    relay (await targets_case(t, WcagLevel.AA, 20i64, 0i64, 20i64, 20i64, "target-size (2.5.8)"));
+    relay (await targets_case(t, WcagLevel.AA, 20i64, 1i64, 100i64, 40i64, "too near to button \"Next\""));
+    relay (await targets_case(t, WcagLevel.AA, 20i64, 2i64, 100i64, 40i64, ""));
+    relay (await targets_case(t, WcagLevel.AA, 24i64, 0i64, 24i64, 24i64, ""));
+    relay (await targets_case(t, WcagLevel.AAA, 43i64, 60i64, 44i64, 44i64, "target-size (2.5.5): button \"Small\""));
+    relay (await targets_case(t, WcagLevel.AAA, 44i64, 0i64, 44i64, 44i64, ""));
+    pass NIL;
+};
+async func:contrast_case = NIL(Tester->:t, WcagLevel:level, int64:ink, int64:paper, int64:size, int64:weight, string:part) {
+    t.config.level = level;
+    Room:r = raw room(COLOURS);
+    r.a = ink; r.b = paper; r.c = size; r.d = weight;
+    drop begin(t, @r);
+    Result<NIL>:e = await settle(t, @r);
+    relay judge(t, e.is_error, part, `ink &{ink} on &{paper}, &{size} pixels, weight &{weight},`);
+    drop r.ends();
+    pass NIL;
+};
+fixed int64:WHITE = 4294967295i64;
+func:grey = int64(int64:v) never fails { pass 4278190080i64 + (v * 65793i64); };
+// Grey 118 on white has 4.54:1, 119 has 4.48:1, 148 has 3.03:1, 149 has 2.99:1, 89 has 7.0:1, 90 has 6.9:1
+async func:contrast = NIL(Tester->:t) {
+    relay (await contrast_case(t, WcagLevel.AA, raw grey(118i64), WHITE, 16i64, 400i64, ""));
+    relay (await contrast_case(t, WcagLevel.AA, raw grey(119i64), WHITE, 16i64, 400i64, "contrast-text"));
+    relay (await contrast_case(t, WcagLevel.AA, raw grey(148i64), WHITE, 24i64, 400i64, ""));
+    relay (await contrast_case(t, WcagLevel.AA, raw grey(150i64), WHITE, 24i64, 400i64, "contrast-text"));
+    relay (await contrast_case(t, WcagLevel.AA, raw grey(148i64), WHITE, 19i64, 700i64, ""));
+    relay (await contrast_case(t, WcagLevel.AA, raw grey(148i64), WHITE, 18i64, 700i64, "contrast-text"));
+    relay (await contrast_case(t, WcagLevel.AA, raw grey(148i64), WHITE, 23i64, 400i64, "contrast-text"));
+    relay (await contrast_case(t, WcagLevel.AAA, raw grey(89i64), WHITE, 16i64, 400i64, ""));
+    relay (await contrast_case(t, WcagLevel.AAA, raw grey(91i64), WHITE, 16i64, 400i64, "contrast-text"));
+    relay (await contrast_case(t, WcagLevel.AAA, raw grey(118i64), WHITE, 24i64, 400i64, ""));
+    // Light ink on dark paper counts the same
+    relay (await contrast_case(t, WcagLevel.AA, raw grey(117i64), 4278190080i64, 16i64, 400i64, ""));
+    relay (await contrast_case(t, WcagLevel.AA, raw grey(115i64), 4278190080i64, 16i64, 400i64, "contrast-text"));
+    pass NIL;
+};
+async func:audit_case = NIL(Tester->:t, WcagLevel:level, int64:kind, int64:a, string:part, string:what) {
+    t.config.level = level;
+    t.config.rules = true;
+    Room:r = raw room(kind);
+    r.a = a;
+    drop begin(t, @r);
+    Result<NIL>:e = await audit(t, @r);
+    relay judge(t, e.is_error, part, what);
+    drop r.ends();
+    pass NIL;
+};
+async func:focus_seen = NIL(Tester->:t) {
+    relay (await audit_case(t, WcagLevel.AA, FOCUS, NOT_AT_ALL, "focus-visible (2.4.7): button \"Middle\"", "a button that doesn't show its focus"));
+    relay (await audit_case(t, WcagLevel.AA, FOCUS, AS_ALWAYS, "", "the ring of the toolkit"));
+    relay (await audit_case(t, WcagLevel.AA, FOCUS, INSET, "", "a ring inside of the button"));
+    relay (await audit_case(t, WcagLevel.AAA, FOCUS, AS_ALWAYS, "", "the ring of the toolkit for AAA"));
+    relay (await audit_case(t, WcagLevel.AAA, FOCUS, FLUSH, "", "a ring just inside of the edge for AAA"));
+    relay (await audit_case(t, WcagLevel.AAA, FOCUS, INSET, "focus-appearance (2.4.13): the focus changes", "a ring away from the edge for AAA"));
+    pass NIL;
+};
+// The field is 48 pixels high and begins 72 or so below the edge: 16 and the button above it
+async func:focus_covered = NIL(Tester->:t) {
+    Room:r = raw room(FOOTER);
+    r.a = 400i64;
+    drop begin(t, @r);
+    relay (await pump(t, @r));
+    int64:n = raw node_of_key(@t.ui, relay find_key(t, raw by_role(Role.Button, "Field")));
+    int64:box = t.ui.nodes[n].parent;
+    int64:top = (t.ui.nodes[n].y - t.ui.nodes[box].y) >> 6i64;
+    drop r.ends();
+    relay (await audit_case(t, WcagLevel.AA, FOOTER, top + 60i64, "", "a field above a footer"));
+    relay (await audit_case(t, WcagLevel.AA, FOOTER, top - 2i64, "focus-not-obscured (2.4.11): button \"Field\"", "a field under a footer"));
+    relay (await audit_case(t, WcagLevel.AA, FOOTER, top + 20i64, "", "a field half under a footer"));
+    relay (await audit_case(t, WcagLevel.AAA, FOOTER, top + 20i64, "focus-not-obscured (2.4.12): button \"Field\"", "a field half under a footer for AAA"));
+    pass NIL;
+};
+async func:names = NIL(Tester->:t) {
+    Room:r = raw room(NAMELESS);
+    drop begin(t, @r);
+    Result<NIL>:e = await pump(t, @r);
+    relay judge(t, e.is_error, "name-role (4.1.2): button \"\"", "a button without a name");
+    drop r.ends();
+    Room:w = raw room(WRONG_STATE);
+    drop begin(t, @w);
+    Result<NIL>:f = await pump(t, @w);
+    relay judge(t, f.is_error, "has the focus", "the focus where it can't be");
+    drop w.ends();
+    pass NIL;
+};
+async func:keyboard = NIL(Tester->:t) {
+    relay (await audit_case(t, WcagLevel.AA, TRAP, 0i64, "keyboard (2.1.2)", "a field that keeps the focus"));
+    relay (await audit_case(t, WcagLevel.AA, LOST, 0i64, "keyboard (2.1.1): no key gets to button \"Lost\"", "a button that no key gets to"));
+    relay (await audit_case(t, WcagLevel.AA, LOST, 1i64, "keyboard (2.1.1): no key gets to button \"Lost\"", "a button that only a pointer can press"));
+    relay (await audit_case(t, WcagLevel.AA, GRID, 0i64, "", "a window without anything wrong"));
+    relay (await audit_case(t, WcagLevel.AA, CODE, 0i64, "", "an editor that takes Tab and lets go of it"));
+    int64:bad = 0i64;
+    while (bad < 2i64) decreases (2i64 - bad) {
+        Room:r = raw room(DIALOG);
+        r.a = bad;
+        drop begin(t, @r);
+        relay click(t, @r, raw by_role(Role.Button, "Ask"));
+        Result<NIL>:e = await audit(t, @r);
+        relay judge(t, e.is_error, is (bad == 1i64) : "Escape doesn't close" : "", "a dialog");
+        drop r.ends();
+        bad = bad + 1i64;
+    }
+    pass NIL;
+};
+async func:waivers = NIL(Tester->:t) {
+    Room:r = raw room(FOCUS);
+    r.a = NOT_AT_ALL;
+    drop begin(t, @r);
+    relay expect(t, !(raw waive(t, "focus-visible", "Middle", "  ")), "an exception needs a reason");
+    relay was_blamed(t, true, "has no reason");
+    relay expect(t, raw waive(t, "focus-visible", "Middle", "the picture of this test needs it"), "with one it counts");
+    relay (await audit(t, @r));
+    relay expect(t, t.waivers[0i64].used > 0i64, "it was used");
+    // It is for this rule and this name only
+    drop r.ends();
+    Room:n = raw room(NAMELESS);
+    drop begin(t, @n);
+    Result<NIL>:e = await pump(t, @n);
+    relay judge(t, e.is_error, "name-role", "a button without a name");
+    drop n.ends();
+    pass NIL;
+};
+pub async func:run_rules = NIL(Tester->:t, string:test) {
+    if (raw is_test(test, "rules: targets")) { relay (await targets(t)); }
+    else if (raw is_test(test, "rules: contrast")) { relay (await contrast(t)); }
+    else if (raw is_test(test, "rules: focus is seen")) { relay (await focus_seen(t)); }
+    else if (raw is_test(test, "rules: focus is covered")) { relay (await focus_covered(t)); }
+    else if (raw is_test(test, "rules: names")) { relay (await names(t)); }
+    else if (raw is_test(test, "rules: keyboard")) { relay (await keyboard(t)); }
+    else if (raw is_test(test, "rules: waivers")) { relay (await waivers(t)); }
+    pass NIL;
+};

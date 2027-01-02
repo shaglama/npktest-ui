@@ -1,0 +1,221 @@
+mod:shrink;
+
+// Makes a trace that fails as short as it gets, and keeps it failing for the same reason: that is the rule which is broken, as blame names it. What is taken out is always a whole deed, so that no button stays down and no word of an input method stays open.
+//
+// Each try begins with the program as new. So a try costs what the trace costs, and their number is limited.
+use "../../../npkgui/src/app/program.npk".{Program};
+use "../../../npkgui/src/system/os_files.npk".{add_all, same_text};
+use "../../../npkgui/src/text/utf8.npk".{Char, char_at};
+use "../../../npkgui/src/ui/ui.npk".{node_of_key, CLICKS, DRAGS, FOCUSES};
+use "../contracts/test_errors.npk".*;
+use "../contracts/test_types.npk".*;
+use "../harness/play.npk".*;
+use "../harness/steps.npk".{begin};
+use "../harness/tester.npk".*;
+use "../locators/find.npk".{can_be_seen};
+use "../locators/input.npk".{Spot, middle_of};
+use "../store/words.npk".{begins_with, line_stop};
+
+// A program that can be tried again and again, and that says after each deed what isn't as it should be
+pub trait:Model = {
+    func:start_over = NIL(Self->:self) never fails;                         // everything as it is when the program begins, and what the test itself knows about it, too
+    func:check = NIL(Self->:self, Tester->:t) never fails { pass NIL; };    // blame(t, "rule", "what is wrong")
+};
+pub struct:Shrink = {
+    Trace:best;                                 // the shortest one so far
+    List<uint8>:rule;
+    List<uint8>:others;                         // other rules that were broken on the way, each in a line: they weren't followed
+    int64:tries; int64:most; bool:spent;        // `spent`: there was more to try
+};
+pub func:new_shrink = Shrink(Trace->:r, fixed uint8[]:rule, int64:most) never fails {
+    List<uint8>:k = raw list_init::<uint8>(32i64);
+    drop add_all(@k, rule);
+    pass Shrink{ best: raw copy_trace(r), rule: move(k), others: raw list_init::<uint8>(1i64), tries: 0i64, most: most, spent: false };
+};
+// Plays a trace with the program as new. True when something is wrong then, and `t.rule` says what
+pub async func:fails_again<P: Program & Model> = bool(Tester->:t, P->:p, Trace->:r) {
+    drop p.start_over();
+    drop begin(t, p);
+    drop p.check(t);
+    int64:atom = -1i64;
+    int64:i = 0i64;
+    while ((i < r.steps.count) && (t.rule.count == 0i64)) decreases (r.steps.count - i) {
+        Result<NIL>:e = await play_step(t, p, r, i);
+        if (e.is_error && (t.rule.count == 0i64)) { drop blame(t, "error", "the harness has failed, and doesn't say why"); }
+        i = i + 1i64;
+        // The program is looked at when a deed is over
+        bool:over = i == r.steps.count;
+        if (!over) { over = r.steps[i].atom != r.steps[i - 1i64].atom; }
+        if (over && (t.rule.count == 0i64)) { drop p.check(t); }
+    }
+    pass t.rule.count > 0i64;
+};
+func:note_other = NIL(Tester->:t, Shrink->:s) never fails {
+    int64:at = 0i64;
+    while (at < s.others.count) decreases (s.others.count - at) {
+        int64:stop = raw line_stop(s.others[0i64...s.others.count], at);
+        if (raw same_text(s.others[at...stop], t.rule[0i64...t.rule.count])) { pass NIL; }
+        at = stop + 1i64;
+    }
+    drop add_all(@s.others, t.rule[0i64...t.rule.count]);
+    drop list_push(@s.others, 10u8);
+    pass NIL;
+};
+// Takes what has happened up to the failure, which may be less than what was tried
+func:take = NIL(Tester->:t, Shrink->:s, move Trace:c) never fails {
+    s.best = move(c);
+    pass NIL;
+};
+// Whether this one fails for the same reason. Then it is the best one
+async func:try_it<P: Program & Model> = bool(Tester->:t, P->:p, Shrink->:s, move Trace:c) {
+    if (s.tries >= s.most) { s.spent = true; pass false; }
+    s.tries = s.tries + 1i64;
+    bool:bad = relay (await fails_again(t, p, @c));
+    if (!bad) { pass false; }
+    if (!(raw same_text(t.rule[0i64...t.rule.count], s.rule[0i64...s.rule.count]))) { drop note_other(t, s); pass false; }
+    drop take(t, s, move(c));
+    pass true;
+};
+// The same without the steps from `from` up to `to`. Its bytes stay as they are: they cost nothing until it is written
+func:without = Trace(Trace->:r, int64:from, int64:to) never fails {
+    Trace:o = raw copy_trace(r);
+    drop list_clear(@o.steps);
+    int64:i = 0i64;
+    while (i < r.steps.count) decreases (r.steps.count - i) { if ((i < from) || (i >= to)) { drop list_push(@o.steps, r.steps[i]); } i = i + 1i64; }
+    pass move(o);
+};
+// Half of all deeds, then a quarter, and so on down to single ones, and those again until each one that is left is needed
+async func:take_out_deeds<P: Program & Model> = NIL(Tester->:t, P->:p, Shrink->:s) {
+    int64:size = raw deeds_in(@s.best);
+    while ((size > 0i64) && !s.spent) unbounded {
+        bool:less = false;
+        int64:at = 0i64;
+        while (!s.spent) unbounded {
+            List<int64>:starts = raw starts_of(@s.best);
+            int64:n = starts.count - 1i64;
+            if (at >= n) { break; }
+            int64:stop = is (at + size < n) : at + size : n;
+            Trace:c = raw without(@s.best, starts[at], starts[stop]);
+            bool:so = relay (await try_it(t, p, s, move(c)));
+            if (so) { less = true; } else { at = at + size; }
+        }
+        if (!less || (size > 1i64)) { size = size / 2i64; }
+    }
+    pass NIL;
+};
+func:is_between = bool(Trace->:r, int64:i) never fails {
+    UiStep:s = r.steps[i];
+    if ((s.kind == STEP_MOVE) || (s.kind == STEP_FINGER_MOVE)) { pass true; }
+    if (s.kind == STEP_PREEDIT) { pass i + 1i64 < r.steps.count; }
+    pass (s.kind == STEP_KEY_DOWN) && ((s.c & 256i64) != 0i64);
+};
+// What is in the middle of a deed and may not matter: where a pointer went on its way, keys that repeat, and what an input method had on the way to its word
+async func:take_out_ways<P: Program & Model> = NIL(Tester->:t, P->:p, Shrink->:s) {
+    Trace:c = raw copy_trace(@s.best);
+    drop list_clear(@c.steps);
+    int64:i = 0i64;
+    while (i < s.best.steps.count) decreases (s.best.steps.count - i) { if (!(raw is_between(@s.best, i))) { drop list_push(@c.steps, s.best.steps[i]); } i = i + 1i64; }
+    if (c.steps.count == s.best.steps.count) { pass NIL; }
+    bool:all = relay (await try_it(t, p, s, move(c)));
+    i = is (all) : 0i64 : s.best.steps.count;
+    while ((i > 0i64) && !s.spent) decreases i {
+        i = i - 1i64;
+        if (raw is_between(@s.best, i)) { Trace:d = raw without(@s.best, i, i + 1i64); discard(relay (await try_it(t, p, s, move(d)))); }
+    }
+    pass NIL;
+};
+// Where a character begins, at `at` or before
+func:character_start = int64(fixed uint8[]:b, int64:at) never fails { int64:i = at; while ((i > 0i64) && (i < b.len)) decreases i { if ((b[i] & 192u8) != 128u8) { break; } i = i - 1i64; } pass i; };
+func:with_text = Trace(Trace->:r, int64:i, int64:from, int64:to) never fails { Trace:o = raw copy_trace(r); o.steps[i].from = from; o.steps[i].to = to; pass move(o); };
+func:halves = int64(Trace->:r, int64:i) never fails { UiStep:s = r.steps[i]; int64:half = raw character_start(r.bytes[s.from...s.to], (s.to - s.from) / 2i64); pass is (half > 0i64) : s.from + half : s.from; };
+// The first half of a text, or the second one, as long as that is enough. What a key writes stays as it is
+async func:shorten_texts<P: Program & Model> = NIL(Tester->:t, P->:p, Shrink->:s) {
+    int64:i = 0i64;
+    while ((i < s.best.steps.count) && !s.spent) decreases (s.best.steps.count - i) {
+        UiStep:q = s.best.steps[i];
+        if ((q.kind == STEP_KEY_DOWN) || (q.to - q.from < 2i64)) { i = i + 1i64; continue; }
+        while (!s.spent) unbounded {
+            int64:from = s.best.steps[i].from;
+            int64:to = s.best.steps[i].to;
+            int64:half = raw halves(@s.best, i);
+            if ((half <= from) || (half >= to)) { break; }
+            Trace:a = raw with_text(@s.best, i, from, half);
+            bool:first = relay (await try_it(t, p, s, move(a)));
+            if (first) { continue; }
+            Trace:b = raw with_text(@s.best, i, half, to);
+            bool:second = relay (await try_it(t, p, s, move(b)));
+            if (!second) { break; }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:with_time = Trace(Trace->:r, int64:i, int64:us) never fails { Trace:o = raw copy_trace(r); o.steps[i].a = us; pass move(o); };
+// A single frame instead of a longer time, or the half of it
+async func:shorten_times<P: Program & Model> = NIL(Tester->:t, P->:p, Shrink->:s) {
+    int64:frame = (1000000i64 + t.config.refresh_hz - 1i64) / t.config.refresh_hz;
+    int64:i = 0i64;
+    while ((i < s.best.steps.count) && !s.spent) decreases (s.best.steps.count - i) {
+        if ((s.best.steps[i].kind == STEP_TIME) && (s.best.steps[i].a > frame)) {
+            Trace:c = raw with_time(@s.best, i, frame);
+            bool:so = relay (await try_it(t, p, s, move(c)));
+            while (!so && !s.spent) unbounded {
+                int64:half = s.best.steps[i].a / 2i64;
+                if (half <= frame) { break; }
+                Trace:d = raw with_time(@s.best, i, half);
+                bool:good = relay (await try_it(t, p, s, move(d)));
+                if (!good) { break; }
+            }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// The middle of what can be used under the pointer
+func:middle_under = Spot(Tester->:t, UiStep->:s) never fails {
+    int64:i = 0i64;
+    while (i < t.ui.under.count) decreases (t.ui.under.count - i) {
+        int64:n = raw node_of_key(@t.ui, t.ui.under[i]);
+        i = i + 1i64;
+        if (n < 0i64) { continue; }
+        if (((t.ui.nodes[n].flags & (CLICKS | DRAGS | FOCUSES)) != 0i64) && (raw can_be_seen(@t.ui, n))) { pass (raw middle_of(t, n)); }
+    }
+    pass Spot{ x: s.x, y: s.y };
+};
+// A click goes to the middle of what it meets, which says more than any other place does
+async func:go_to_middles<P: Program & Model> = NIL(Tester->:t, P->:p, Shrink->:s) {
+    Trace:c = raw copy_trace(@s.best);
+    bool:other = false;
+    drop p.start_over();
+    drop begin(t, p);
+    int64:i = 0i64;
+    while (i < s.best.steps.count) decreases (s.best.steps.count - i) {
+        Result<NIL>:e = await play_step(t, p, @s.best, i);
+        UiStep:q = s.best.steps[i];
+        if ((q.kind == STEP_DOWN) || (q.kind == STEP_FINGER_DOWN)) {
+            Spot:m = raw middle_under(t, @q);
+            if ((m.x != q.x) || (m.y != q.y)) {
+                other = true;
+                int64:k = i;
+                while (k < c.steps.count) decreases (c.steps.count - k) {
+                    if (c.steps[k].atom != q.atom) { break; }
+                    if ((c.steps[k].x == q.x) && (c.steps[k].y == q.y)) { c.steps[k].x = m.x; c.steps[k].y = m.y; }
+                    k = k + 1i64;
+                }
+                if (i > 0i64) { if ((c.steps[i - 1i64].kind == STEP_MOVE) && (c.steps[i - 1i64].atom == q.atom)) { c.steps[i - 1i64].x = m.x; c.steps[i - 1i64].y = m.y; } }
+            }
+        }
+        i = i + 1i64;
+    }
+    if (other) { discard(relay (await try_it(t, p, s, move(c)))); }
+    pass NIL;
+};
+pub async func:shrink<P: Program & Model> = NIL(Tester->:t, P->:p, Shrink->:s) {
+    if ((raw deeds_in(@s.best)) < 1i64) { pass NIL; }
+    relay (await take_out_deeds(t, p, s));
+    relay (await take_out_ways(t, p, s));
+    relay (await shorten_texts(t, p, s));
+    relay (await shorten_times(t, p, s));
+    if (!s.spent) { relay (await go_to_middles(t, p, s)); }
+    pass NIL;
+};

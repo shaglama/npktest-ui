@@ -1,0 +1,201 @@
+mod:golden_store;
+
+// Golden pictures: how a window should look, one PNG for each, and a list of all of them that says what its pixels are. They only change when somebody accepts another picture: a test puts that under .pending/, and never over the one that is there.
+use "../../../npkgui/src/system/os_files.npk".{add_all, same_text, WholeFile, Folder, FileKind};
+use "../../../npkcompress/src/checksum/xxhash.npk".{xxh64};
+use "../store/confined.npk".*;
+use "../store/picture_files.npk".*;
+use "../store/words.npk".*;
+
+pub struct:Golden = {
+    string:path;                                // <suite>/<test>/<step>@<scale>-<theme>.png
+    int64:width; int64:height;
+    uint64:hash;                                // XXH64 of the pixels
+    uint64:fonts;                               // and of all fonts that were there
+    string:why;                                 // "" when every byte counts. Else why an eye decides
+};
+pub struct:Manifest = { bool:good; List<Golden>:lines; List<int64>:order; };    // `order`: which of them comes first by its path, which second
+pub fixed string:MANIFEST = "MANIFEST.tsv";
+pub fixed string:PENDING = ".pending/";
+fixed int64:MOST_TEXT = 16777216i64;
+pub func:as_line = string(Golden->:g) never fails {
+    pass `&{g.path}&{"\t"}&{g.width}&{"\t"}&{g.height}&{"\t"}&{raw hex_of(g.hash)}&{"\t"}&{raw hex_of(g.fonts)}&{"\t"}&{is (string_bytes(g.why).len == 0i64) : "exact" : "tolerant"}&{"\t"}&{g.why}&{"\n"}`;
+};
+pub struct:ReadLine = { bool:good; Golden:golden; };
+// Takes the line as its own, so that what it says isn't tied to the file that it was read from
+pub func:read_line = ReadLine(move List<uint8>:own) never fails {
+    fixed uint8[]:line = own[0i64...own.count];
+    ReadLine:r = ReadLine{ good: false, golden: Golden{ path: "", width: 0i64, height: 0i64, hash: 0u64, fonts: 0u64, why: "" } };
+    if ((raw columns_in(line)) != 7i64) { pass move(r); }
+    Span:p = raw column_of(line, 0i64);
+    if (!(raw is_inner_name(line[p.from...p.to]))) { pass move(r); }
+    Span:a = raw column_of(line, 1i64); Number:w = raw number_of(line[a.from...a.to]);
+    Span:b = raw column_of(line, 2i64); Number:h = raw number_of(line[b.from...b.to]);
+    Span:c = raw column_of(line, 3i64); HexNumber:x = raw number_of_hex(line[c.from...c.to]);
+    Span:d = raw column_of(line, 4i64); HexNumber:f = raw number_of_hex(line[d.from...d.to]);
+    Span:e = raw column_of(line, 6i64);
+    if (!w.good || !h.good || !x.good || !f.good) { pass move(r); }
+    r.golden.path = raw owned(line[p.from...p.to]);
+    r.golden.width = w.value; r.golden.height = h.value; r.golden.hash = x.value; r.golden.fonts = f.value;
+    r.golden.why = raw owned(line[e.from...e.to]);
+    r.good = true;
+    pass move(r);
+};
+func:no_lines = Manifest() never fails { pass Manifest{ good: true, lines: raw list_init::<Golden>(16i64), order: raw list_init::<int64>(16i64) }; };
+// Which one of `lines` it is, or -1 - n when it isn't there and would be the n-th in order
+pub func:find_golden = int64(Manifest->:m, fixed uint8[]:path) never fails {
+    int64:low = 0i64;
+    int64:high = m.order.count;
+    while (low < high) decreases (high - low) {
+        int64:k = (low + high) / 2i64;
+        int64:o = raw order_of(string_bytes(m.lines[m.order[k]].path), path);
+        if (o == 0i64) { pass m.order[k]; }
+        if (o < 0i64) { low = k + 1i64; } else { high = k; }
+    }
+    pass -1i64 - low;
+};
+pub func:put_golden = NIL(Manifest->:m, move Golden:g) never fails {
+    int64:k = raw find_golden(m, string_bytes(g.path));
+    if (k >= 0i64) { m.lines[k] = move(g); pass NIL; }
+    int64:place = -1i64 - k;
+    drop list_push(@m.order, 0i64);
+    int64:i = m.order.count - 1i64;
+    while (i > place) decreases (i - place) { m.order[i] = m.order[i - 1i64]; i = i - 1i64; }
+    m.order[place] = m.lines.count;
+    drop list_push(@m.lines, move(g));
+    pass NIL;
+};
+// The list of a folder. One that isn't there is empty, and good; `good` is false when somebody has written something else into it
+pub func:read_manifest = Manifest(string:root) never fails {
+    Manifest:m = raw no_lines();
+    WholeFile:f = raw read_inside(root, MANIFEST, MOST_TEXT);
+    if (!f.good) { m.good = !(raw is_there(root, MANIFEST)); pass move(m); }
+    fixed uint8[]:b = f.bytes[0i64...f.bytes.len];
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        int64:stop = raw line_stop(b, at);
+        if ((stop > at) && (b[at] != 35u8)) { ReadLine:r = raw read_line(raw copied(b[at...stop])); if (r.good) { drop put_golden(@m, move(r.golden)); } else { m.good = false; } }
+        at = stop + 1i64;
+    }
+    pass move(m);
+};
+pub func:write_manifest = bool(string:root, Manifest->:m) never fails {
+    List<uint8>:o = raw list_init::<uint8>(256i64);
+    drop add_all(@o, string_bytes("# path\twidth\theight\tXXH64 of the pixels\tXXH64 of the fonts\tcompared\twhy\n"));
+    int64:i = 0i64;
+    while (i < m.order.count) decreases (m.order.count - i) { string:s = raw as_line(@m.lines[m.order[i]]); drop add_all(@o, string_bytes(s)); i = i + 1i64; }
+    pass (raw write_inside(root, MANIFEST, o[0i64...o.count]));
+};
+// Where a golden picture is. The names of the suite and the test become what a file can be called, and that of the picture has to be it: "" when it isn't
+pub func:golden_name = string(string:suite, string:test, string:step, int64:scale_120, string:theme) never fails {
+    string:word = raw file_word(step);
+    if (!(raw same_text(string_bytes(word), string_bytes(step)))) { pass ""; }
+    pass `&{raw file_word(suite)}/&{raw file_word(test)}/&{word}@&{scale_120}-&{theme}.png`;
+};
+func:without_png = string(string:path) never fails { fixed uint8[]:b = string_bytes(path); int64:n = is (b.len > 4i64) : b.len - 4i64 : b.len; pass (raw owned(b[0i64...n])); };
+pub func:heat_name = string(string:path) never fails { pass `&{PENDING}&{raw without_png(path)}.heat.png`; };
+pub func:line_name = string(string:path) never fails { pass `&{PENDING}&{raw without_png(path)}.tsv`; };
+// What a window looks like now, for somebody to look at and to accept
+pub func:put_pending = bool(string:root, Golden->:g, fixed uint8[]:pixels) never fails {
+    PictureBytes:p = raw png_of(pixels, g.width, g.height);
+    if (!p.good) { pass false; }
+    drop make_root(root);
+    string:name = string_concat(PENDING, g.path);
+    string:list = raw line_name(g.path);
+    string:line = raw as_line(g);
+    pass (raw write_inside(root, name, p.bytes[0i64...p.length])) && (raw write_inside(root, list, string_bytes(line)));
+};
+pub func:put_heat = bool(string:root, string:path, PlainPicture->:heat) never fails {
+    if (!heat.good) { pass false; }
+    PictureBytes:p = raw png_of(heat.pixels[0i64...heat.pixels.len], heat.width, heat.height);
+    if (!p.good) { pass false; }
+    string:name = raw heat_name(path);
+    pass (raw write_inside(root, name, p.bytes[0i64...p.length]));
+};
+func:add_folder = NIL(string:root, string:inner, int64:depth, List<string>->:found) never fails decreases depth {
+    Folder:f = raw list_inside(root, inner, 100000i64);
+    int64:i = 0i64;
+    while (i < f.entries.count) decreases (f.entries.count - i) {
+        string:one = raw owned(f.text[f.entries[i].from...f.entries[i].to]);
+        string:name = `&{inner}/&{one}`;
+        if ((f.entries[i].kind == FileKind.Folder) && (depth > 0i64)) { drop add_folder(root, name, depth - 1i64, found); }
+        if ((f.entries[i].kind == FileKind.Plain) && (raw ends_with(string_bytes(name), string_bytes(".tsv")))) { drop list_push(found, move(name)); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// Pictures that wait for somebody, in order
+pub func:pending_goldens = Manifest(string:root) never fails {
+    Manifest:m = raw no_lines();
+    List<string>:found = raw list_init::<string>(8i64);
+    drop add_folder(root, ".pending", 3i64, @found);
+    int64:i = 0i64;
+    while (i < found.count) decreases (found.count - i) {
+        WholeFile:f = raw read_inside(root, found[i], 65536i64);
+        fixed uint8[]:b = f.bytes[0i64...f.bytes.len];
+        ReadLine:r = raw read_line(raw copied(b[0i64...(raw line_stop(b, 0i64))]));
+        bool:own = false;
+        if (f.good && r.good) { string:name = raw line_name(r.golden.path); own = (raw order_of(string_bytes(name), string_bytes(found[i]))) == 0i64; }
+        if (own) { drop put_golden(@m, move(r.golden)); } else { m.good = false; }
+        i = i + 1i64;
+    }
+    pass move(m);
+};
+#[derive(Copy)]
+pub enum:GoldenState = { Good; Missing; NoPicture; Another; };
+// Whether the picture of a line is there, and is the one that the line says
+pub func:state_of_golden = GoldenState(string:root, Golden->:g) never fails {
+    WholeFile:f = raw read_inside(root, g.path, 268435456i64);
+    if (!f.good) { pass GoldenState.Missing; }
+    PlainPicture:p = raw picture_from(f.bytes[0i64...f.bytes.len]);
+    if (!p.good) { pass GoldenState.NoPicture; }
+    pass is ((p.width == g.width) && (p.height == g.height) && ((raw xxh64(p.pixels[0i64...p.pixels.len], 0u64)) == g.hash)) : GoldenState.Good : GoldenState.Another;
+};
+#[derive(Copy)]
+pub struct:Accepted = { bool:good; int64:count; };
+// Those that wait and are like `pattern` take their places, and their lines in the list are others. Nothing else changes
+pub func:accept_goldens = Accepted(string:root, string:pattern) never fails {
+    Accepted:a = Accepted{ good: true, count: 0i64 };
+    Manifest:m = raw read_manifest(root);
+    if (!m.good) { a.good = false; pass a; }
+    Manifest:p = raw pending_goldens(root);
+    int64:i = 0i64;
+    while (i < p.order.count) decreases (p.order.count - i) {
+        int64:k = p.order[i];
+        if (raw is_like(string_bytes(p.lines[k].path), string_bytes(pattern))) {
+            string:from = string_concat(PENDING, p.lines[k].path);
+            string:list = raw line_name(p.lines[k].path);
+            string:heat = raw heat_name(p.lines[k].path);
+            if (raw move_inside(root, from, p.lines[k].path)) {
+                discard(raw remove_inside(root, list));
+                discard(raw remove_inside(root, heat));
+                drop put_golden(@m, Golden{ path: string_concat(p.lines[k].path, ""), width: p.lines[k].width, height: p.lines[k].height, hash: p.lines[k].hash, fonts: p.lines[k].fonts, why: string_concat(p.lines[k].why, "") });
+                a.count = a.count + 1i64;
+            }
+            else { a.good = false; }
+        }
+        i = i + 1i64;
+    }
+    if (a.count > 0i64) { if (!(raw write_manifest(root, @m))) { a.good = false; } }
+    pass a;
+};
+// What waits for the test of this name is of an earlier run
+pub func:drop_pending = NIL(string:root, string:path) never fails {
+    string:name = string_concat(PENDING, path);
+    string:list = raw line_name(path);
+    string:heat = raw heat_name(path);
+    discard(raw remove_inside(root, name));
+    discard(raw remove_inside(root, list));
+    discard(raw remove_inside(root, heat));
+    pass NIL;
+};
+// Which of the list nobody has asked for: `asked` has the names of a whole run, each in a line
+pub func:orphans = List<string>(Manifest->:m, fixed uint8[]:asked) never fails {
+    Manifest:a = raw no_lines();
+    int64:at = 0i64;
+    while (at < asked.len) decreases (asked.len - at) { int64:stop = raw line_stop(asked, at); if (stop > at) { drop put_golden(@a, Golden{ path: raw owned(asked[at...stop]), width: 0i64, height: 0i64, hash: 0u64, fonts: 0u64, why: "" }); } at = stop + 1i64; }
+    List<string>:o = raw list_init::<string>(4i64);
+    int64:i = 0i64;
+    while (i < m.order.count) decreases (m.order.count - i) { int64:k = m.order[i]; if ((raw find_golden(@a, string_bytes(m.lines[k].path))) < 0i64) { drop list_push(@o, string_concat(m.lines[k].path, "")); } i = i + 1i64; }
+    pass move(o);
+};

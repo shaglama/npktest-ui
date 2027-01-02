@@ -1,0 +1,70 @@
+mod:heat_picture;
+
+// Three pictures next to each other for who looks at a failure: as it should be, as it is, and where they differ. In the third one what is the same is pale and grey, an edge that is only smoothed in another way is yellow, and what is wrong is crimson.
+use "../contracts/test_types.npk".{Tolerance};
+use "../store/picture_files.npk".{PlainPicture};
+use "./frame_diff.npk".*;
+
+pub struct:Comparison = { DiffVerdict:verdict; PlainPicture:heat; };
+fixed int64:GAP = 8i64;
+func:higher = int64(int64:a, int64:b) pure never fails { pass is (a > b) : a : b; };
+func:fits = bool(fixed uint8[]:p, int64:w, int64:h) pure never fails { if ((w < 0i64) || (h < 0i64) || (w > 8192i64) || (h > 8192i64)) { pass false; } pass p.len >= 4i64 * w * h; };
+// On a larger area. What isn't there is magenta that can be seen through, which no window draws
+func:on_area = buffer(fixed uint8[]:p, int64:w, int64:h, int64:wide, int64:high) never fails {
+    buffer:o = buffer_new(4i64 * wide * high);
+    int64:y = 0i64;
+    while (y < high) decreases (high - y) {
+        int64:x = 0i64;
+        while (x < wide) decreases (wide - x) {
+            int64:to = 4i64 * ((y * wide) + x);
+            if ((x < w) && (y < h)) { int64:at = 4i64 * ((y * w) + x); o[to] = p[at]; o[to + 1i64] = p[at + 1i64]; o[to + 2i64] = p[at + 2i64]; o[to + 3i64] = p[at + 3i64]; }
+            else { o[to] = 64u8; o[to + 2i64] = 64u8; o[to + 3i64] = 64u8; }
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass move(o);
+};
+func:put = NIL(uint8[]:o, int64:at, uint8:b, uint8:g, uint8:r) never fails { o[at] = b; o[at + 1i64] = g; o[at + 2i64] = r; o[at + 3i64] = 255u8; pass NIL; };
+func:draw_three = NIL(uint8[]:to, int64:wide, fixed uint8[]:a, fixed uint8[]:b, fixed uint8[]:marks, int64:w, int64:h) never fails {
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) {
+        int64:x = 0i64;
+        while (x < w) decreases (w - x) {
+            int64:at = 4i64 * ((y * w) + x);
+            int64:one = 4i64 * ((y * wide) + x);
+            int64:two = one + (4i64 * (w + GAP));
+            int64:three = two + (4i64 * (w + GAP));
+            int64:k = 0i64;
+            while (k < 4i64) decreases (4i64 - k) { to[one + k] = a[at + k]; to[two + k] = b[at + k]; k = k + 1i64; }
+            uint8:m = marks[(y * w) + x];
+            if (m == MARK_WRONG) { drop put(to, three, 60u8, 20u8, 220u8); }
+            else if (m == MARK_SMOOTH) { drop put(to, three, 0u8, 215u8, 255u8); }
+            else {
+                int64:grey = (((b[at] => int64) * 29i64) + ((b[at + 1i64] => int64) * 150i64) + ((b[at + 2i64] => int64) * 77i64)) >> 8i64;
+                uint8:pale = (200i64 + (grey / 5i64)) =>! uint8;
+                drop put(to, three, pale, pale, pale);
+            }
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+pub func:compare_all = Comparison(fixed uint8[]:was, int64:w1, int64:h1, fixed uint8[]:is_now, int64:w2, int64:h2, Tolerance:t) never fails {
+    Comparison:c = Comparison{ verdict: raw no_verdict(), heat: PlainPicture{ good: false, width: 0i64, height: 0i64, pixels: buffer_new(0i64) } };
+    if (!(raw fits(was, w1, h1)) || !(raw fits(is_now, w2, h2))) { pass move(c); }
+    int64:w = raw higher(w1, w2);
+    int64:h = raw higher(h1, h2);
+    if ((w == 0i64) || (h == 0i64)) { pass move(c); }
+    buffer:a = raw on_area(was, w1, h1, w, h);
+    buffer:b = raw on_area(is_now, w2, h2, w, h);
+    buffer:marks = buffer_new(w * h);
+    c.verdict = raw diff_marked(a[0i64...a.len], b[0i64...b.len], w, h, t, marks[0i64...marks.len]);
+    if ((w1 != w2) || (h1 != h2)) { c.verdict.same = false; }
+    int64:wide = (3i64 * w) + (2i64 * GAP);
+    buffer:o = buffer_new(4i64 * wide * h);
+    drop draw_three(o[0i64...o.len], wide, a[0i64...a.len], b[0i64...b.len], marks[0i64...marks.len], w, h);
+    c.heat = PlainPicture{ good: true, width: wide, height: h, pixels: move(o) };
+    pass move(c);
+};

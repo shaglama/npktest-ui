@@ -1,0 +1,40 @@
+mod:step_words;
+
+// A trace as lines of a scenario, which somebody can read, change, and run again with run_scenario. Each step is a line `step KIND X Y A B C "TEXT"`, in which the zeros at the end are left out.
+use "../../../npkgui/src/system/os_files.npk".{add_all};
+use "../contracts/test_types.npk".*;
+use "../store/words.npk".{is_control};
+
+pub fixed string[31]:STEP_WORDS = ["", "move", "down", "up", "wheel", "wheel-stops", "key-down", "key-up", "text", "preedit", "finger-down", "finger-moves", "finger-up", "leave", "resize", "scale", "focus", "paste", "drag-over", "drop", "drag-left", "deed", "theme", "answer", "close",
+    "time", "frame", "fault", "audit", "clipboard", "work"];
+pub func:step_word = string(int64:kind) never fails { pass is ((kind >= 1i64) && (kind <= LAST_STEP)) : string_concat(STEP_WORDS[kind], "") : ""; };
+func:hex_digit = uint8(uint8:v) pure never fails { pass is (v < 10u8) : 48u8 + v : 87u8 + v; };
+// A text between quotes, so that `quoted` of a scenario reads the same bytes
+pub func:put_quoted = NIL(List<uint8>->:o, fixed uint8[]:b) never fails {
+    drop list_push(o, 34u8);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if ((c == 34u8) || (c == 92u8)) { drop list_push(o, 92u8); drop list_push(o, c); }
+        else if (c == 10u8) { drop list_push(o, 92u8); drop list_push(o, 110u8); }
+        else if (raw is_control(b, i)) { drop list_push(o, 92u8); drop list_push(o, 120u8); drop list_push(o, raw hex_digit(c >> 4u8)); drop list_push(o, raw hex_digit(c & 15u8)); }
+        else { drop list_push(o, c); }
+        i = i + 1i64;
+    }
+    drop list_push(o, 34u8);
+    pass NIL;
+};
+pub func:put_step = NIL(List<uint8>->:o, Trace->:r, int64:i) never fails {
+    UiStep:s = r.steps[i];
+    string:word = raw step_word(s.kind);
+    drop add_all(o, string_bytes("step "));
+    drop add_all(o, string_bytes(word));
+    int64[5]:n = [s.x, s.y, s.a, s.b, s.c];
+    int64:last = 5i64;
+    while (last > 0i64) decreases last { if (n[last - 1i64] != 0i64) { break; } last = last - 1i64; }
+    int64:k = 0i64;
+    while (k < last) decreases (last - k) { string:v = ` &{n[k]}`; drop add_all(o, string_bytes(v)); k = k + 1i64; }
+    if (s.to > s.from) { drop list_push(o, 32u8); drop put_quoted(o, r.bytes[s.from...s.to]); }
+    drop list_push(o, 10u8);
+    pass NIL;
+};

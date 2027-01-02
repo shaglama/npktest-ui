@@ -1,0 +1,118 @@
+mod:watch;
+
+// Who wants to see a test while it runs connects to a socket, which is a file that only the same user can open. There is no port of a network, and nobody is listened to: what comes from there is thrown away, so that a viewer can't change anything.
+//
+// What is sent are messages: four letters, 32 bits of zero, how many bytes follow (64 bits, little-endian), and these. "TEST" is the name of a test, "FRAM" the microseconds (64 bits), the number of the frame (64 bits) and the picture as QOI, "SAID" why a test has failed.
+use "../../../npkgui/src/system/os_files.npk".{answer_of, add_all};
+
+fixed int64:SYS_CLOSE = 3i64;
+fixed int64:SYS_SOCKET = 41i64;
+fixed int64:SYS_SENDTO = 44i64;
+fixed int64:SYS_RECVFROM = 45i64;
+fixed int64:SYS_SHUTDOWN = 48i64;
+fixed int64:SYS_BIND = 49i64;
+fixed int64:SYS_LISTEN = 50i64;
+fixed int64:SYS_SETSOCKOPT = 54i64;
+fixed int64:SYS_GETSOCKOPT = 55i64;
+fixed int64:SYS_UNLINK = 87i64;
+fixed int64:SYS_UMASK = 95i64;
+fixed int64:SYS_GETEUID = 107i64;
+fixed int64:SYS_ACCEPT4 = 288i64;
+fixed int64:CLOSES = 524288i64;                 // SOCK_CLOEXEC
+fixed int64:NO_WAIT = 2048i64;                  // SOCK_NONBLOCK
+fixed int64:AT_ONCE = 64i64;                     // MSG_DONTWAIT
+fixed int64:QUIET = 16384i64;                   // MSG_NOSIGNAL
+fixed int64:MOST_VIEWERS = 8i64;
+pub struct:Watch = { int64:door; List<int64>:viewers; string:path; };       // `door` -1: nobody can come
+pub func:no_watch = Watch() never fails { pass Watch{ door: -1i64, viewers: raw list_init::<int64>(1i64), path: "" }; };
+func:close_file = NIL(int64:f) never fails { if (f >= 0i64) { discard(raw answer_of(sys(SYS_CLOSE, f))); } pass NIL; };
+// Somebody who leaves. What they have said is thrown away first, for the kernel takes back what is still on its way to them when something is left unread
+func:send_away = NIL(int64:s) never fails {
+    discard(raw answer_of(sys(SYS_SHUTDOWN, s, 0i64)));
+    buffer:b = buffer_new(65536i64);
+    while (true) unbounded { if ((raw answer_of(sys(SYS_RECVFROM, s, b[0i64...65536i64].ptr, 65536i64, AT_ONCE, 0i64, 0i64))) <= 0i64) { break; } }
+    drop close_file(s);
+    pass NIL;
+};
+// False when there is something with this name already, or its folder can't be written to
+pub func:open_door = bool(Watch->:w, string:path) never fails {
+    fixed uint8[]:p = string_bytes(path);
+    if ((p.len == 0i64) || (p.len > 107i64)) { pass false; }
+    buffer:at = buffer_new(110i64);
+    at[0i64] = 1u8;
+    for (int64:i in 0i64...p.len) { if (p[i] == 0u8) { pass false; } at[2i64 + i] = p[i]; }
+    int64:s = raw answer_of(sys(SYS_SOCKET, 1i64, 1i64 | CLOSES | NO_WAIT, 0i64));
+    if (s < 0i64) { pass false; }
+    // The file is there with these rights from its first moment on
+    int64:before = raw answer_of(sys(SYS_UMASK, 127i64));
+    bool:good = (raw answer_of(sys(SYS_BIND, s, at[0i64...110i64].ptr, 110i64))) >= 0i64;
+    discard(raw answer_of(sys(SYS_UMASK, before)));
+    if (good) { good = (raw answer_of(sys(SYS_LISTEN, s, 4i64))) >= 0i64; }
+    if (!good) { drop close_file(s); pass false; }
+    w.door = s;
+    w.path = string_concat(path, "");
+    pass true;
+};
+// The same user, and nobody else, also where the folder lets others in
+func:is_own = bool(int64:s) never fails {
+    buffer:who = buffer_new(12i64);
+    buffer:n = buffer_new(4i64);
+    n[0i64] = 12u8;
+    if ((raw answer_of(sys(SYS_GETSOCKOPT, s, 1i64, 17i64, who[0i64...12i64].ptr, n[0i64...4i64].ptr))) < 0i64) { pass false; }
+    int64:user = (who[4i64] => int64) | ((who[5i64] => int64) << 8i64) | ((who[6i64] => int64) << 16i64) | ((who[7i64] => int64) << 24i64);
+    pass user == (raw answer_of(sys(SYS_GETEUID)));
+};
+func:let_in = NIL(Watch->:w) never fails {
+    while (w.viewers.count < MOST_VIEWERS) decreases (MOST_VIEWERS - w.viewers.count) {
+        int64:s = raw answer_of(sys(SYS_ACCEPT4, w.door, 0i64, 0i64, CLOSES));
+        if (s < 0i64) { break; }
+        if (!(raw is_own(s))) { drop close_file(s); break; }
+        // Who doesn't take a picture within a second isn't waited for again
+        buffer:second = buffer_new(16i64);
+        second[0i64] = 1u8;
+        discard(raw answer_of(sys(SYS_SETSOCKOPT, s, 1i64, 21i64, second[0i64...16i64].ptr, 16i64)));
+        drop list_push(@w.viewers, s);
+    }
+    pass NIL;
+};
+func:send_bytes = bool(int64:s, fixed uint8[]:b) never fails {
+    int64:done = 0i64;
+    while (done < b.len) decreases (b.len - done) {
+        fixed uint8[]:left = b[done...b.len];
+        int64:n = raw answer_of(sys(SYS_SENDTO, s, left.ptr =>! uint8->, left.len, QUIET, 0i64, 0i64));
+        if (n <= 0i64) { pass false; }
+        done = done + n;
+    }
+    pass true;
+};
+pub func:is_watched = bool(Watch->:w) never fails { if (w.door < 0i64) { pass false; } drop let_in(w); pass w.viewers.count > 0i64; };
+pub func:show_all = NIL(Watch->:w, string:tag, fixed uint8[]:bytes) never fails {
+    if (!(raw is_watched(w))) { pass NIL; }
+    List<uint8>:m = raw list_init::<uint8>(bytes.len + 16i64);
+    drop add_all(@m, string_bytes(tag));
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { drop list_push(@m, 0u8); i = i + 1i64; }
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { drop list_push(@m, ((bytes.len >> (8i64 * i)) & 255i64) =>! uint8); i = i + 1i64; }
+    drop add_all(@m, bytes);
+    i = w.viewers.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        int64:s = w.viewers[i];
+        if (!(raw send_bytes(s, m[0i64...m.count]))) { drop close_file(s); w.viewers[i] = w.viewers[w.viewers.count - 1i64]; drop list_truncate(@w.viewers, w.viewers.count - 1i64); }
+    }
+    pass NIL;
+};
+pub func:close_door = NIL(Watch->:w) never fails {
+    if (w.door < 0i64) { pass NIL; }
+    int64:i = 0i64;
+    while (i < w.viewers.count) decreases (w.viewers.count - i) { drop send_away(w.viewers[i]); i = i + 1i64; }
+    drop list_clear(@w.viewers);
+    drop close_file(w.door);
+    w.door = -1i64;
+    fixed uint8[]:p = string_bytes(w.path);
+    buffer:at = buffer_new(p.len + 1i64);
+    for (int64:k in 0i64...p.len) { at[k] = p[k]; }
+    discard(raw answer_of(sys(SYS_UNLINK, at[0i64...at.len].ptr)));
+    pass NIL;
+};

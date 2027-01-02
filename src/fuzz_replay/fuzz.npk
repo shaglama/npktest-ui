@@ -1,0 +1,87 @@
+mod:fuzz;
+
+// Does random things with a program until something is wrong, and then looks for the shortest way to it. The seed decides everything: the same one gives the same deeds.
+use "../../../npkgui/src/app/program.npk".{Program};
+use "../../../npkgui/src/system/os_files.npk".{add_all, same_text};
+use "../contracts/test_errors.npk".*;
+use "../contracts/test_types.npk".*;
+use "../harness/play.npk".*;
+use "../harness/steps.npk".{begin};
+use "../harness/tester.npk".*;
+use "../store/words.npk".{hex_of, copied, line_stop};
+use "./deeds.npk".{do_something};
+use "./random.npk".*;
+use "./shrink.npk".*;
+use "./remarks.npk".{trace_as_text};
+
+// So many random deeds, one after another. How many there were before something was wrong: all of them, if nothing was
+async func:do_random<P: Program & Model> = int64(Tester->:t, P->:p, int64:deeds) {
+    Random:r = raw random(t.config.seed);
+    drop p.start_over();
+    drop begin(t, p);
+    drop p.check(t);
+    int64:n = 0i64;
+    while ((n < deeds) && (t.rule.count == 0i64)) decreases (deeds - n) {
+        Result<NIL>:e = await do_something(t, p, @r);
+        if (e.is_error && (t.rule.count == 0i64)) { drop blame(t, "error", "the harness has failed, and doesn't say why"); }
+        if (t.rule.count == 0i64) { drop p.check(t); }
+        n = n + 1i64;
+        // Who has closed the window begins again with the next test
+        if (t.closed) { t.closed = false; }
+    }
+    pass n;
+};
+func:is_rule = bool(Tester->:t, List<uint8>->:rule) never fails { pass (raw same_text(t.rule[0i64...t.rule.count], (<-rule)[0i64...rule.count])); };
+func:rule_now = List<uint8>(Tester->:t) never fails { pass (raw copied(t.rule[0i64...t.rule.count])); };
+func:trace_now = Trace(Tester->:t) never fails { pass (raw copy_trace(@t.trace)); };
+func:set_rule = NIL(Tester->:t, List<uint8>->:rule) never fails { drop list_clear(@t.rule); drop add_all(@t.rule, (<-rule)[0i64...rule.count]); pass NIL; };
+func:say_others = NIL(Tester->:t, Shrink->:s) never fails {
+    int64:at = 0i64;
+    while (at < s.others.count) decreases (s.others.count - at) {
+        int64:stop = raw line_stop(s.others[0i64...s.others.count], at);
+        string:name = raw text_of(s.others[at...stop]);
+        drop say(t, `    something else was wrong on the way, and wasn't followed: &{name}`);
+        at = stop + 1i64;
+    }
+    pass NIL;
+};
+// Tries a trace that has failed twice more, makes it shorter, and says it as a scenario in `t.story`. The window is as the shortest trace leaves it
+pub async func:explain<P: Program & Model> = NIL(Tester->:t, P->:p, int64:deeds) {
+    List<uint8>:rule = raw rule_now(t);
+    Trace:was = raw trace_now(t);
+    bool:first = relay (await fails_again(t, p, @was));
+    bool:same_first = first && (raw is_rule(t, @rule));
+    bool:second = relay (await fails_again(t, p, @was));
+    bool:same_second = second && (raw is_rule(t, @rule));
+    string:seed = raw hex_of(t.config.seed);
+    if (!same_first || !same_second) {
+        int64:times = 1i64 + (is (same_first) : 1i64 : 0i64) + (is (same_second) : 1i64 : 0i64);
+        drop set_rule(t, @rule);
+        string:name = raw text_of(t.rule[0i64...t.rule.count]);
+        drop list_clear(@t.rule);
+        drop blame(t, "flaky", `flaky: the same &{deeds} deeds with seed &{seed} have failed &{times} times of 3 with "&{name}". Something in the program depends on more than what was done with it`);
+        fail ETuiExpected;
+    }
+    // Most of what can be wrong shows without a picture, too, and a try takes a small part of the time then
+    bool:draws = t.config.draws;
+    if (draws) { t.config.draws = false; bool:so = relay (await fails_again(t, p, @was)); if (!so || !(raw is_rule(t, @rule))) { t.config.draws = true; } }
+    Shrink:s = raw new_shrink(@was, rule[0i64...rule.count], t.config.most_shrink_replays);
+    relay (await shrink(t, p, @s));
+    t.config.draws = draws;
+    drop p.start_over();
+    drop begin(t, p);
+    List<uint8>:story = relay (await trace_as_text(t, p, @s.best));
+    t.story = move(story);
+    if (t.rule.count == 0i64) { drop p.check(t); }
+    if (t.rule.count == 0i64) { drop set_rule(t, @rule); }
+    drop say(t, `&{deeds} deeds with seed &{seed} came to this, and &{raw deeds_in(@s.best)} of them are enough, after &{s.tries} tries&{is (s.spent) : ". There was more to try: most_shrink_replays is used up" : ""}`);
+    drop say_others(t, @s);
+    fail ETuiExpected;
+};
+// A test: fails when random deeds break a rule, or when `check` of the program's Model blames something
+pub async func:fuzz<P: Program & Model> = NIL(Tester->:t, P->:p, int64:deeds) {
+    int64:n = relay (await do_random(t, p, deeds));
+    if (t.rule.count == 0i64) { pass NIL; }
+    relay (await explain(t, p, n));
+    pass NIL;
+};

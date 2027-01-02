@@ -1,0 +1,134 @@
+mod:words;
+
+// Small things with text that the stores and reports need: numbers in base 16, patterns with a star, lines and columns.
+pub func:hex_of = string(uint64:v) never fails {
+    buffer:o = buffer_new(16i64);
+    int64:i = 0i64;
+    while (i < 16i64) decreases (16i64 - i) { uint8:d = ((v >> ((4i64 * (15i64 - i)) =>! uint64)) & 15u64) =>! uint8; o[i] = is (d < 10u8) : 48u8 + d : 87u8 + d; i = i + 1i64; }
+    fixed uint8[]:w = o[0i64...16i64];
+    pass string_concat(string_from_bytes(w.ptr, w.len), "");
+};
+pub struct:Number = { bool:good; int64:value; };
+pub func:number_of = Number(fixed uint8[]:b) never fails {
+    Number:no = Number{ good: false, value: 0i64 };
+    bool:minus = false;
+    int64:i = 0i64;
+    if (b.len > 0i64) { if (b[0i64] == 45u8) { minus = true; i = 1i64; } }
+    if ((b.len <= i) || (b.len > 18i64)) { pass no; }
+    int64:v = 0i64;
+    while (i < b.len) decreases (b.len - i) { if ((b[i] < 48u8) || (b[i] > 57u8)) { pass no; } v = (v * 10i64) + ((b[i] - 48u8) => int64); i = i + 1i64; }
+    pass Number{ good: true, value: is (minus) : -v : v };
+};
+pub struct:HexNumber = { bool:good; uint64:value; };
+pub func:number_of_hex = HexNumber(fixed uint8[]:b) never fails {
+    HexNumber:no = HexNumber{ good: false, value: 0u64 };
+    if ((b.len < 1i64) || (b.len > 16i64)) { pass no; }
+    uint64:v = 0u64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint64:d = 16u64;
+        if ((b[i] >= 48u8) && (b[i] <= 57u8)) { d = (b[i] - 48u8) => uint64; } else if ((b[i] >= 97u8) && (b[i] <= 102u8)) { d = (b[i] - 87u8) => uint64; }
+        if (d == 16u64) { pass no; }
+        v = (v << 4u64) | d;
+        i = i + 1i64;
+    }
+    pass HexNumber{ good: true, value: v };
+};
+// The same bytes as a text of its own
+pub func:owned = string(fixed uint8[]:b) never fails {
+    int64:n = b.len;
+    buffer:o = buffer_new(n + 1i64);
+    for (int64:i in 0i64...n) { o[i] = b[i]; }
+    fixed uint8[]:w = o[0i64...n];
+    pass string_concat(string_from_bytes(w.ptr, w.len), "");
+};
+pub func:copied = List<uint8>(fixed uint8[]:b) never fails { List<uint8>:o = raw list_init::<uint8>(b.len + 1i64); int64:i = 0i64; while (i < b.len) decreases (b.len - i) { drop list_push(@o, b[i]); i = i + 1i64; } pass move(o); };
+// Where the line that begins at `from` stops: at its 10, or at the last byte
+pub func:line_stop = int64(fixed uint8[]:b, int64:from) never fails { int64:i = from; while (i < b.len) decreases (b.len - i) { if (b[i] == 10u8) { pass i; } i = i + 1i64; } pass b.len; };
+#[derive(Copy)]
+pub struct:Span = { int64:from; int64:to; };
+// Column `n` of a line, with a 9 between two. Empty when there are fewer
+pub func:column_of = Span(fixed uint8[]:line, int64:n) never fails {
+    int64:from = 0i64;
+    int64:k = 0i64;
+    int64:i = 0i64;
+    while (i <= line.len) decreases (line.len + 1i64 - i) {
+        bool:stop = i == line.len;
+        if (!stop) { stop = line[i] == 9u8; }
+        if (stop) { if (k == n) { pass Span{ from: from, to: i }; } k = k + 1i64; from = i + 1i64; }
+        i = i + 1i64;
+    }
+    pass Span{ from: line.len, to: line.len };
+};
+pub func:columns_in = int64(fixed uint8[]:line) never fails { int64:n = 1i64; int64:i = 0i64; while (i < line.len) decreases (line.len - i) { if (line[i] == 9u8) { n = n + 1i64; } i = i + 1i64; } pass n; };
+// Which of two comes first: less than 0, 0, or more than 0. By bytes, as sort does with LC_ALL=C
+pub func:order_of = int64(fixed uint8[]:a, fixed uint8[]:b) never fails {
+    int64:n = is (a.len < b.len) : a.len : b.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { if (a[i] != b[i]) { pass (a[i] => int64) - (b[i] => int64); } i = i + 1i64; }
+    pass a.len - b.len;
+};
+pub func:begins_with = bool(fixed uint8[]:a, fixed uint8[]:b) never fails { if (a.len < b.len) { pass false; } int64:i = 0i64; while (i < b.len) decreases (b.len - i) { if (a[i] != b[i]) { pass false; } i = i + 1i64; } pass true; };
+pub func:ends_with = bool(fixed uint8[]:a, fixed uint8[]:b) never fails { if (a.len < b.len) { pass false; } int64:i = 0i64; while (i < b.len) decreases (b.len - i) { if (a[a.len - b.len + i] != b[i]) { pass false; } i = i + 1i64; } pass true; };
+// A name for a file: letters, digits, - . and _ stay, and everything else is an underscore, so that nothing in it is a path, a link or hidden. At most 120 of them
+pub func:file_word = string(string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    if (b.len == 0i64) { pass "_"; }
+    int64:n = is (b.len > 120i64) : 120i64 : b.len;
+    buffer:o = buffer_new(n);
+    for (int64:i in 0i64...n) {
+        uint8:c = b[i];
+        bool:plain = ((c >= 48u8) && (c <= 57u8)) || ((c >= 65u8) && (c <= 90u8)) || ((c >= 97u8) && (c <= 122u8)) || (c == 45u8) || (c == 95u8) || ((c == 46u8) && (i > 0i64));
+        o[i] = is (plain) : c : 95u8;
+    }
+    pass (raw owned(o[0i64...n]));
+};
+// Whether a name is like a pattern, in which * stands for anything, a / as well. Its time grows with the product of both lengths at most
+pub func:is_like = bool(fixed uint8[]:name, fixed uint8[]:pattern) never fails {
+    int64:i = 0i64;
+    int64:k = 0i64;
+    int64:star = -1i64;                         // the last one of the pattern, and where in the name it was met
+    int64:met = 0i64;
+    while (i < name.len) unbounded {
+        bool:same = false;
+        bool:star_here = false;
+        if (k < pattern.len) { star_here = pattern[k] == 42u8; same = !star_here && (pattern[k] == name[i]); }
+        if (star_here) { star = k; met = i; k = k + 1i64; }
+        else if (same) { i = i + 1i64; k = k + 1i64; }
+        else if (star >= 0i64) { met = met + 1i64; i = met; k = star + 1i64; }
+        else { pass false; }
+    }
+    while (k < pattern.len) decreases (pattern.len - k) { if (pattern[k] != 42u8) { pass false; } k = k + 1i64; }
+    pass true;
+};
+// Numbers in files: the lowest byte first
+pub func:put_number = NIL(List<uint8>->:o, uint64:v, int64:bytes) never fails { int64:i = 0i64; while (i < bytes) decreases (bytes - i) { drop list_push(o, ((v >> ((8i64 * i) =>! uint64)) & 255u64) =>! uint8); i = i + 1i64; } pass NIL; };
+pub func:number_at = uint64(fixed uint8[]:b, int64:at, int64:bytes) never fails { uint64:v = 0u64; int64:i = 0i64; while (i < bytes) decreases (bytes - i) { v = v | ((b[at + i] => uint64) << ((8i64 * i) =>! uint64)); i = i + 1i64; } pass v; };
+// U+200E and U+200F, U+2028 to U+202E and U+2066 to U+2069: what makes a line end or run the other way, and is no letter itself
+func:turns_lines = bool(fixed uint8[]:b, int64:i) never fails {
+    if ((i < 0i64) || (i + 2i64 >= b.len)) { pass false; }
+    if (b[i] != 226u8) { pass false; }
+    uint8:c = b[i + 2i64];
+    if (b[i + 1i64] == 128u8) { pass (c == 142u8) || (c == 143u8) || ((c >= 168u8) && (c <= 174u8)); }
+    pass (b[i + 1i64] == 129u8) && (c >= 166u8) && (c <= 169u8);
+};
+// Whether this byte is one, or a part of one, that does something to a terminal or to the text around it: those below 32, 127, U+0080 to U+009F, and those that turn a line
+pub func:is_control = bool(fixed uint8[]:b, int64:i) never fails {
+    uint8:c = b[i];
+    if ((c < 32u8) || (c == 127u8)) { pass true; }
+    if (c < 128u8) { pass false; }
+    if (c == 194u8) { if (i + 1i64 < b.len) { pass (b[i + 1i64] >= 128u8) && (b[i + 1i64] < 160u8); } pass false; }
+    if ((c < 160u8) && (i > 0i64)) { if (b[i - 1i64] == 194u8) { pass true; } }
+    pass (raw turns_lines(b, i)) || (raw turns_lines(b, i - 1i64)) || (raw turns_lines(b, i - 2i64));
+};
+// A name of the toolkit's own fits if it is in this line: bytes may be anything
+pub func:text_of = string(fixed uint8[]:b) never fails {
+    int64:n = is (b.len > 200i64) : 200i64 : b.len;
+    // Not through the middle of a character
+    if (b.len > n) { while (n > 190i64) decreases n { if ((b[n] & 192u8) != 128u8) { break; } n = n - 1i64; } }
+    buffer:o = buffer_new(n + 4i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { o[i] = is (raw is_control(b, i)) : 32u8 : b[i]; i = i + 1i64; }
+    fixed uint8[]:w = o[0i64...n];
+    pass string_concat(string_from_bytes(w.ptr, w.len), is (b.len > n) : "..." : "");
+};

@@ -1,0 +1,223 @@
+mod:input;
+
+// What somebody does with a window. Places are where things are, and a click goes the way of a pointer that comes there: through whole pixels of the screen, and into what is in front.
+use "../../../npkgui/src/app/program.npk".{Program};
+use "../../../npkgui/src/system/os_files.npk".{add_all};
+use "../../../npkgui/src/text/utf8.npk".{Char, char_at};
+use "../../../npkgui/src/ui/theme.npk".{ThemeKind};
+use "../../../npkgui/src/ui/events.npk".*;
+use "../../../npkgui/src/ui/ui.npk".{Ui, UiNode, node_of_key, is_under, OFF, CLICKS, DRAGS, FOCUSES};
+use "../contracts/test_errors.npk".*;
+use "../contracts/test_types.npk".*;
+use "../harness/tester.npk".*;
+use "../harness/steps.npk".*;
+use "./find.npk".*;
+
+#[derive(Copy)]
+pub struct:Spot = { int64:x; int64:y; };        // logical pixels with 6 fractional bits
+// What a pointer on a screen with this scale can point at: it knows whole pixels
+pub func:on_pixel = int64(int64:v, int64:scale_120) pure never fails { int64:px = ((v * scale_120) + 3840i64) / 7680i64; pass ((px * 7680i64) + (scale_120 / 2i64)) / scale_120; };
+pub func:spot = Spot(Tester->:t, int64:x, int64:y) never fails { pass Spot{ x: raw on_pixel(x, t.ui.scale_120), y: raw on_pixel(y, t.ui.scale_120) }; };
+func:at = UiStep(int64:kind, Spot:s) never fails { UiStep:q = raw plain_step(kind); q.x = s.x; q.y = s.y; pass q; };
+// The middle of what can be seen of a box
+pub func:middle_of = Spot(Tester->:t, int64:node) never fails {
+    UiNode:n = t.ui.nodes[node];
+    int64:x0 = is (n.x > n.seen.x0) : n.x : n.seen.x0;
+    int64:y0 = is (n.y > n.seen.y0) : n.y : n.seen.y0;
+    int64:x1 = is (n.x + n.width < n.seen.x1) : n.x + n.width : n.seen.x1;
+    int64:y1 = is (n.y + n.height < n.seen.y1) : n.y + n.height : n.seen.y1;
+    pass (raw spot(t, (x0 + x1) / 2i64, (y0 + y1) / 2i64));
+};
+
+// --- The pointer, by places
+// Somebody holds these modifiers, as in MOD_CTRL | MOD_SHIFT, whatever they do with the mouse from now on. 0: none any more
+pub func:hold_mods = NIL(Tester->:t, int64:mods) never fails { t.mods = mods & MOD_ALL; pass NIL; };
+pub func:move_to<P: Program> = NIL(Tester->:t, P->:p, Spot:s) never fails { drop new_deed(t); drop hand(t, p, raw at(STEP_MOVE, s), string_bytes("")); pass NIL; };
+pub func:press_at<P: Program> = NIL(Tester->:t, P->:p, Spot:s, int64:button) never fails {
+    drop new_deed(t);
+    drop hand(t, p, raw at(STEP_MOVE, s), string_bytes(""));
+    UiStep:d = raw at(STEP_DOWN, s);
+    d.a = button;
+    drop hand(t, p, d, string_bytes(""));
+    pass NIL;
+};
+pub func:let_go<P: Program> = NIL(Tester->:t, P->:p, int64:button) never fails { UiStep:u = raw at(STEP_UP, Spot{ x: t.ui.pointer_x, y: t.ui.pointer_y }); u.a = button; drop hand(t, p, u, string_bytes("")); pass NIL; };
+pub func:click_at<P: Program> = NIL(Tester->:t, P->:p, Spot:s, int64:button) never fails { drop press_at(t, p, s, button); drop let_go(t, p, button); pass NIL; };
+// From one place to another, by so many moves between them
+pub func:drag_from<P: Program> = NIL(Tester->:t, P->:p, Spot:a, Spot:b, int64:moves) never fails {
+    drop press_at(t, p, a, BUTTON_LEFT);
+    int64:n = is (moves < 1i64) : 1i64 : moves;
+    int64:i = 1i64;
+    while (i <= n) decreases (n + 1i64 - i) { drop hand(t, p, raw at(STEP_MOVE, raw spot(t, a.x + (((b.x - a.x) * i) / n), a.y + (((b.y - a.y) * i) / n))), string_bytes("")); i = i + 1i64; }
+    drop let_go(t, p, BUTTON_LEFT);
+    pass NIL;
+};
+// How far what is there should move, in logical pixels: down with a dy below 0
+pub func:wheel_at<P: Program> = NIL(Tester->:t, P->:p, Spot:s, int64:dx, int64:dy, int64:mods) never fails {
+    drop new_deed(t);
+    drop hand(t, p, raw at(STEP_MOVE, s), string_bytes(""));
+    UiStep:w = raw plain_step(STEP_WHEEL);
+    w.a = dx << 6i64; w.b = dy << 6i64; w.c = mods;
+    drop hand(t, p, w, string_bytes(""));
+    pass NIL;
+};
+pub func:pointer_leaves<P: Program> = NIL(Tester->:t, P->:p) never fails { drop new_deed(t); drop hand(t, p, raw plain_step(STEP_LEAVE), string_bytes("")); pass NIL; };
+func:finger = UiStep(int64:kind, Spot:s) never fails { UiStep:f = raw at(kind, s); f.a = 1i64; pass f; };
+pub func:finger_down<P: Program> = NIL(Tester->:t, P->:p, Spot:s) never fails { drop new_deed(t); drop hand(t, p, raw finger(STEP_FINGER_DOWN, s), string_bytes("")); pass NIL; };
+pub func:finger_to<P: Program> = NIL(Tester->:t, P->:p, Spot:s) never fails { drop hand(t, p, raw finger(STEP_FINGER_MOVE, s), string_bytes("")); pass NIL; };
+pub func:finger_up<P: Program> = NIL(Tester->:t, P->:p) never fails { drop hand(t, p, raw finger(STEP_FINGER_UP, Spot{ x: t.ui.finger.last_x, y: t.ui.finger.last_y }), string_bytes("")); pass NIL; };
+
+// --- The pointer, by what is there
+// Where something can be pressed, or why it can't
+func:reach = Spot(Tester->:t, Locator->:l) {
+    int64:n = relay find_node(t, l);
+    if (!(raw can_be_seen(@t.ui, n))) { drop blame(t, "not-seen", `&{raw called(t, n)}, &{raw where_of(t, n)}, can't be seen: bring_into_view scrolls to it`); fail ETuiCovered; }
+    if ((t.ui.nodes[n].flags & OFF) != 0i64) { drop blame(t, "off", `&{raw called(t, n)} can't be used just now`); fail ETuiCovered; }
+    pass (raw middle_of(t, n));
+};
+// Whether a pointer that is there now has reached it, or what is in it, and nothing that lies over it
+func:reached = NIL(Tester->:t, int64:key) {
+    if (raw is_under(@t.ui, key)) { pass NIL; }
+    string:over = is (t.ui.under.count > 0i64) : raw called_key(t, t.ui.under[0i64]) : "nothing";
+    drop blame(t, "covered", `&{raw called_key(t, key)} lies under something else: &{over} is in front`);
+    fail ETuiCovered;
+};
+pub func:hover<P: Program> = NIL(Tester->:t, P->:p, move Locator:l) {
+    Spot:s = relay reach(t, @l);
+    int64:key = t.ui.nodes[relay find_node(t, @l)].key;
+    drop move_to(t, p, s);
+    relay reached(t, key);
+    pass NIL;
+};
+func:click_with<P: Program> = NIL(Tester->:t, P->:p, Locator->:l, int64:button, int64:times) {
+    Spot:s = relay reach(t, l);
+    int64:key = t.ui.nodes[relay find_node(t, l)].key;
+    drop new_deed(t);
+    drop hand(t, p, raw at(STEP_MOVE, s), string_bytes(""));
+    relay reached(t, key);
+    int64:i = 0i64;
+    while (i < times) decreases (times - i) {
+        UiStep:d = raw at(STEP_DOWN, s);
+        d.a = button;
+        drop hand(t, p, d, string_bytes(""));
+        drop let_go(t, p, button);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+pub func:click<P: Program> = NIL(Tester->:t, P->:p, move Locator:l) { relay click_with(t, p, @l, BUTTON_LEFT, 1i64); pass NIL; };
+pub func:double_click<P: Program> = NIL(Tester->:t, P->:p, move Locator:l) { relay click_with(t, p, @l, BUTTON_LEFT, 2i64); pass NIL; };
+pub func:click_right<P: Program> = NIL(Tester->:t, P->:p, move Locator:l) { relay click_with(t, p, @l, BUTTON_RIGHT, 1i64); pass NIL; };
+pub func:tap<P: Program> = NIL(Tester->:t, P->:p, move Locator:l) { Spot:s = relay reach(t, @l); drop finger_down(t, p, s); drop finger_up(t, p); pass NIL; };
+// From one thing to another, by eight moves between them
+pub func:drag_onto<P: Program> = NIL(Tester->:t, P->:p, move Locator:what, move Locator:onto) { Spot:a = relay reach(t, @what); Spot:b = relay reach(t, @onto); drop drag_from(t, p, a, b, 8i64); pass NIL; };
+pub func:drag_by<P: Program> = NIL(Tester->:t, P->:p, move Locator:what, int64:dx, int64:dy) { Spot:a = relay reach(t, @what); drop drag_from(t, p, a, raw spot(t, a.x + (dx << 6i64), a.y + (dy << 6i64)), 8i64); pass NIL; };
+pub func:wheel_over<P: Program> = NIL(Tester->:t, P->:p, move Locator:l, int64:dx, int64:dy) { Spot:s = relay reach(t, @l); drop wheel_at(t, p, s, dx, dy, 0i64); pass NIL; };
+
+// --- What a screen reader does, which needs no place
+func:number_of_deed = int64(AccessDeed:d) pure never fails { pass d =>! int64; };
+pub func:do_deed<P: Program> = NIL(Tester->:t, P->:p, move Locator:l, AccessDeed:d, int64:number, int64:other, string:text) {
+    int64:n = relay find_node(t, @l);
+    UiStep:s = raw plain_step(STEP_DEED);
+    s.a = t.ui.nodes[n].key;
+    s.b = raw number_of_deed(d);
+    s.x = number;
+    s.y = other;
+    drop new_deed(t);
+    drop hand(t, p, s, string_bytes(text));
+    pass NIL;
+};
+// Scrolls until it can be seen. That takes some time where things move softly: settle waits for it
+pub func:bring_into_view<P: Program> = NIL(Tester->:t, P->:p, move Locator:l) { relay do_deed(t, p, move(l), AccessDeed.Show, 0i64, 0i64, ""); pass NIL; };
+pub func:focus_on<P: Program> = NIL(Tester->:t, P->:p, move Locator:l) { relay do_deed(t, p, move(l), AccessDeed.Focus, 0i64, 0i64, ""); pass NIL; };
+
+// --- The keyboard
+func:key_step = UiStep(int64:kind, KeyChord:c) never fails { UiStep:s = raw plain_step(kind); s.a = c.key; s.b = c.key; s.c = c.mods; pass s; };
+pub func:key_down<P: Program> = NIL(Tester->:t, P->:p, KeyChord:c) never fails { drop new_deed(t); drop hand(t, p, raw key_step(STEP_KEY_DOWN, c), string_bytes("")); pass NIL; };
+pub func:key_up<P: Program> = NIL(Tester->:t, P->:p, KeyChord:c) never fails { drop hand(t, p, raw key_step(STEP_KEY_UP, c), string_bytes("")); pass NIL; };
+pub func:press_chord<P: Program> = NIL(Tester->:t, P->:p, KeyChord:c) never fails { drop key_down(t, p, c); drop key_up(t, p, c); pass NIL; };
+func:chord_named = KeyChords(Tester->:t, string:name) { KeyChords:c = raw key_chords(string_bytes(name)); if (!c.ok) { drop blame(t, "scenario", `no key is called "&{name}"`); fail ETuiScenario; } pass c; };
+// "Ctrl+S", "Escape", or two in a row: "Ctrl+K Ctrl+O"
+pub func:press<P: Program> = NIL(Tester->:t, P->:p, string:name) {
+    KeyChords:c = relay chord_named(t, name);
+    drop press_chord(t, p, c.first);
+    if (c.second.key != 0i64) { drop press_chord(t, p, c.second); }
+    pass NIL;
+};
+pub fixed int64:REPEAT_AFTER_US = 500000i64;
+pub fixed int64:REPEAT_EACH_US = 33000i64;
+// Holds a key down for so long: it comes again and again while time passes, as the window system would send it. Time goes on with the next pump_us
+pub func:hold_key<P: Program> = NIL(Tester->:t, P->:p, string:name, int64:us) {
+    KeyChords:c = relay chord_named(t, name);
+    drop key_down(t, p, c.first);
+    UiStep:r = raw key_step(STEP_KEY_DOWN, c.first);
+    r.c = r.c | 256i64;
+    int64:at_us = t.now_us + REPEAT_AFTER_US;
+    int64:stop = t.now_us + us;
+    while (at_us < stop) decreases (stop - at_us) { discard(raw hand_later(t, at_us, r, string_bytes(""))); at_us = at_us + REPEAT_EACH_US; }
+    discard(raw hand_later(t, stop, raw key_step(STEP_KEY_UP, c.first), string_bytes("")));
+    pass NIL;
+};
+// A key for each character, as on a keyboard that has them all
+pub func:type_bytes<P: Program> = NIL(Tester->:t, P->:p, fixed uint8[]:text) never fails {
+    int64:i = 0i64;
+    while (i < text.len) decreases (text.len - i) {
+        Char:c = raw char_at(text, i);
+        int64:next = is (i + c.size > text.len) : text.len : i + c.size;
+        UiStep:d = raw plain_step(STEP_KEY_DOWN);
+        d.a = is (c.c == 10u32) : KEY_ENTER : (is (c.c == 9u32) : KEY_TAB : (is (c.c < 128u32) : c.c => int64 : 16777216i64 + (c.c => int64)));
+        d.b = d.a;
+        UiStep:u = d;
+        u.kind = STEP_KEY_UP;
+        drop new_deed(t);
+        if ((c.c == 10u32) || (c.c == 9u32)) { drop hand(t, p, d, string_bytes("")); } else { drop hand(t, p, d, text[i...next]); }
+        drop hand(t, p, u, string_bytes(""));
+        i = next;
+    }
+    pass NIL;
+};
+pub func:type_in<P: Program> = NIL(Tester->:t, P->:p, string:text) never fails { drop type_bytes(t, p, string_bytes(text)); pass NIL; };
+
+// --- An input method: what it is working on, with the caret in it, and what it has made in the end. Everything from the first of them to the end belongs together
+pub func:compose<P: Program> = NIL(Tester->:t, P->:p, string:text, int64:caret) never fails {
+    drop new_deed(t);
+    UiStep:s = raw plain_step(STEP_PREEDIT);
+    s.a = caret; s.b = caret;
+    drop hand(t, p, s, string_bytes(text));
+    pass NIL;
+};
+pub func:commit<P: Program> = NIL(Tester->:t, P->:p, string:text) never fails { drop new_deed(t); drop hand(t, p, raw plain_step(STEP_TEXT), string_bytes(text)); pass NIL; };
+pub func:give_up_composing<P: Program> = NIL(Tester->:t, P->:p) never fails { UiStep:s = raw plain_step(STEP_PREEDIT); s.a = -1i64; s.b = -1i64; drop hand(t, p, s, string_bytes("")); pass NIL; };
+
+// --- The desktop around it
+pub func:fill_clipboard<P: Program> = NIL(Tester->:t, P->:p, string:text) never fails { drop new_deed(t); drop hand(t, p, raw plain_step(STEP_CLIPBOARD), string_bytes(text)); pass NIL; };
+pub func:paste_bytes<P: Program> = NIL(Tester->:t, P->:p, fixed uint8[]:text) never fails { drop new_deed(t); drop hand(t, p, raw plain_step(STEP_PASTE), text); pass NIL; };
+pub func:drop_files<P: Program> = NIL(Tester->:t, P->:p, Spot:s, string:paths) never fails {
+    drop new_deed(t);
+    UiStep:o = raw at(STEP_DRAG_OVER, s);
+    o.a = 1i64;
+    drop hand(t, p, o, string_bytes(paths));
+    o.kind = STEP_DROP;
+    drop hand(t, p, o, string_bytes(paths));
+    pass NIL;
+};
+pub func:resize<P: Program> = NIL(Tester->:t, P->:p, int64:width, int64:height) never fails { UiStep:s = raw plain_step(STEP_RESIZE); s.a = width; s.b = height; drop new_deed(t); drop hand(t, p, s, string_bytes("")); pass NIL; };
+pub func:set_scale<P: Program> = NIL(Tester->:t, P->:p, int64:scale_120) never fails { UiStep:s = raw plain_step(STEP_SCALE); s.a = scale_120; drop new_deed(t); drop hand(t, p, s, string_bytes("")); pass NIL; };
+pub func:set_theme<P: Program> = NIL(Tester->:t, P->:p, ThemeKind:k) never fails {
+    UiStep:s = raw plain_step(STEP_THEME);
+    s.a = is (k == ThemeKind.Light) : 1i64 : (is (k == ThemeKind.Contrast) : 2i64 : 0i64);
+    drop new_deed(t);
+    drop hand(t, p, s, string_bytes(""));
+    pass NIL;
+};
+pub func:window_focus<P: Program> = NIL(Tester->:t, P->:p, bool:has) never fails { UiStep:s = raw plain_step(STEP_FOCUS); s.a = is (has) : 1i64 : 0i64; drop new_deed(t); drop hand(t, p, s, string_bytes("")); pass NIL; };
+pub func:ask_to_close<P: Program> = NIL(Tester->:t, P->:p) never fails { drop new_deed(t); drop hand(t, p, raw plain_step(STEP_CLOSE), string_bytes("")); pass NIL; };
+// Somebody answers the dialog with this number, which expect_asked gives: with a path in each line, or "" when they have given up
+pub func:answer<P: Program> = NIL(Tester->:t, P->:p, int64:number, string:paths) never fails {
+    UiStep:s = raw plain_step(STEP_ANSWER);
+    s.a = number;
+    s.b = is (string_bytes(paths).len == 0i64) : 1i64 : 0i64;
+    drop new_deed(t);
+    drop hand(t, p, s, string_bytes(paths));
+    pass NIL;
+};

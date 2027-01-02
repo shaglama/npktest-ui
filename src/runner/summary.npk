@@ -1,0 +1,109 @@
+mod:summary;
+
+// What came of all tests, for other programs: as JUnit, which most CI systems read, and as JSON. The tests are in the order of the suite, whoever was finished first.
+use "../../../npkgui/src/system/os_files.npk".{add_all};
+use "../../../npkgui/src/text/utf8.npk".{Char, char_at};
+use "./suite.npk".{Outcome, Ending, ending_word};
+
+pub struct:Counts = { int64:passed; int64:failed; int64:skipped; int64:crashed; int64:timed_out; };
+pub func:count_all = Counts(List<Outcome>->:l) never fails {
+    Counts:c = Counts{ passed: 0i64, failed: 0i64, skipped: 0i64, crashed: 0i64, timed_out: 0i64 };
+    int64:i = 0i64;
+    while (i < l.count) decreases (l.count - i) {
+        pick ((<-l)[i].ending) {
+            (Ending.Passed) { c.passed = c.passed + 1i64; }, (Ending.Failed) { c.failed = c.failed + 1i64; }, (Ending.Skipped) { c.skipped = c.skipped + 1i64; }, (Ending.Crashed) { c.crashed = c.crashed + 1i64; }, (Ending.TimedOut) { c.timed_out = c.timed_out + 1i64; }
+        }
+        i = i + 1i64;
+    }
+    pass c;
+};
+pub func:bad_ones = int64(Counts->:c) pure never fails { pass c.failed + c.crashed + c.timed_out; };
+func:put = NIL(List<uint8>->:o, string:s) never fails { drop add_all(o, string_bytes(s)); pass NIL; };
+func:put_sign = NIL(List<uint8>->:o, fixed uint8[]:b, int64:at, Char:c) never fails { if (c.c == 65533u32) { drop add_all(o, string_bytes("�")); } else { drop add_all(o, b[at...(at + c.size)]); } pass NIL; };
+// XML has no way to write most control characters, so there is a space for them
+func:put_xml = NIL(List<uint8>->:o, fixed uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        Char:c = raw char_at(b, i);
+        int64:at = i;
+        i = is (at + c.size > b.len) : b.len : at + c.size;
+        if (c.c == 38u32) { drop put(o, "&amp;"); } else if (c.c == 60u32) { drop put(o, "&lt;"); } else if (c.c == 62u32) { drop put(o, "&gt;"); } else if (c.c == 34u32) { drop put(o, "&quot;"); }
+        else if (((c.c < 32u32) && (c.c != 10u32)) || ((c.c >= 127u32) && (c.c < 160u32)) || (c.c == 65534u32) || (c.c == 65535u32)) { drop list_push(o, 32u8); }
+        else { drop put_sign(o, b, at, c); }
+    }
+    pass NIL;
+};
+// Seconds with three digits after the point
+func:seconds = string(int64:ms) never fails { int64:r = ms % 1000i64; pass `&{ms / 1000i64}.&{r / 100i64}&{(r / 10i64) % 10i64}&{r % 10i64}`; };
+pub func:as_junit = List<uint8>(string:suite, List<Outcome>->:l, bool:plain) never fails {
+    List<uint8>:o = raw list_init::<uint8>(1024i64);
+    Counts:c = raw count_all(l);
+    drop put(@o, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites>\n  <testsuite name=\"");
+    drop put_xml(@o, string_bytes(suite));
+    string:head = `" tests="&{l.count}" failures="&{c.failed}" errors="&{c.crashed + c.timed_out}" skipped="&{c.skipped}">&{"\n"}`;
+    drop put(@o, head);
+    int64:i = 0i64;
+    while (i < l.count) decreases (l.count - i) {
+        Outcome->:q = @(<-l)[i];
+        drop put(@o, "    <testcase classname=\"");
+        drop put_xml(@o, string_bytes(suite));
+        drop put(@o, "\" name=\"");
+        drop put_xml(@o, string_bytes(q.test));
+        drop put(@o, "\"");
+        if (!plain) { string:t = raw seconds(q.real_ms); drop put(@o, " time=\""); drop put(@o, t); drop put(@o, "\""); }
+        if (q.ending == Ending.Passed) { drop put(@o, "/>\n"); }
+        else {
+            string:kind = is (q.ending == Ending.Skipped) : "skipped" : (is (q.ending == Ending.Failed) : "failure" : "error");
+            string:word = raw ending_word(q.ending);
+            drop put(@o, ">\n      <"); drop put(@o, kind); drop put(@o, " message=\"");
+            if (q.rule.count > 0i64) { drop put_xml(@o, q.rule[0i64...q.rule.count]); } else { drop put(@o, word); }
+            drop put(@o, "\">");
+            drop put_xml(@o, q.said[0i64...q.said.count]);
+            drop put(@o, "</"); drop put(@o, kind); drop put(@o, ">\n    </testcase>\n");
+        }
+        i = i + 1i64;
+    }
+    drop put(@o, "  </testsuite>\n</testsuites>\n");
+    pass move(o);
+};
+func:digit = uint8(uint32:v) pure never fails { pass is (v < 10u32) : 48u8 + (v =>! uint8) : 87u8 + (v =>! uint8); };
+func:put_json = NIL(List<uint8>->:o, fixed uint8[]:b) never fails {
+    drop list_push(o, 34u8);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        Char:c = raw char_at(b, i);
+        int64:at = i;
+        i = is (at + c.size > b.len) : b.len : at + c.size;
+        if ((c.c == 34u32) || (c.c == 92u32)) { drop list_push(o, 92u8); drop list_push(o, c.c =>! uint8); }
+        else if (c.c == 10u32) { drop put(o, "\\n"); }
+        else if ((c.c < 32u32) || (c.c == 127u32)) { drop put(o, "\\u00"); drop list_push(o, raw digit(c.c >> 4u32)); drop list_push(o, raw digit(c.c & 15u32)); }
+        else { drop put_sign(o, b, at, c); }
+    }
+    drop list_push(o, 34u8);
+    pass NIL;
+};
+pub func:as_json = List<uint8>(string:suite, List<Outcome>->:l, bool:plain) never fails {
+    List<uint8>:o = raw list_init::<uint8>(1024i64);
+    Counts:c = raw count_all(l);
+    drop put(@o, "{\"suite\": ");
+    drop put_json(@o, string_bytes(suite));
+    string:head = `, "passed": &{c.passed}, "failed": &{c.failed}, "skipped": &{c.skipped}, "crashed": &{c.crashed}, "timed_out": &{c.timed_out}, "tests": [`;
+    drop put(@o, head);
+    int64:i = 0i64;
+    while (i < l.count) decreases (l.count - i) {
+        Outcome->:q = @(<-l)[i];
+        drop put(@o, is (i > 0i64) : ",\n  {\"name\": " : "\n  {\"name\": ");
+        drop put_json(@o, string_bytes(q.test));
+        string:word = raw ending_word(q.ending);
+        string:more = `, "result": "&{word}", "frames": &{q.frames}, "virtual_us": &{q.virtual_us}`;
+        drop put(@o, more);
+        if (!plain) { string:ms = `, "ms": &{q.real_ms}`; drop put(@o, ms); }
+        if (q.rule.count > 0i64) { drop put(@o, ", \"rule\": "); drop put_json(@o, q.rule[0i64...q.rule.count]); }
+        if (q.said.count > 0i64) { drop put(@o, ", \"said\": "); drop put_json(@o, q.said[0i64...q.said.count]); }
+        if (q.warned.count > 0i64) { drop put(@o, ", \"noticed\": "); drop put_json(@o, q.warned[0i64...q.warned.count]); }
+        drop put(@o, "}");
+        i = i + 1i64;
+    }
+    drop put(@o, "\n]}\n");
+    pass move(o);
+};

@@ -1,0 +1,293 @@
+mod:t_input;
+
+// Finding things and using them: gates 6, 7 and 8, and work in the background.
+use "../../npkgui/src/api/npkgui_api.npk".*;
+use "../../npkgui/src/system/os_files.npk".{add_all, same_text, write_whole, remove_file};
+use "../src/api/npktest_ui_api.npk".*;
+use "../src/store/words.npk".{owned};
+use "./room.npk".*;
+use "./told.npk".*;
+
+pub fixed string:INPUT_TESTS = "input: many things\ninput: scales\ninput: writing\ninput: composing\ninput: keys\ninput: modifiers\ninput: covered\ninput: files\ninput: dialog\ninput: fingers";
+async func:many_things = NIL(Tester->:t) {
+    Room:r = raw room(MANY);
+    r.a = 5000i64;
+    drop begin(t, @r);
+    relay expect_there(t, raw by_role(Role.Label, "Entry 0"));
+    relay expect_there(t, raw by_name("Entry 4999"));
+    relay expect_there(t, raw by_text("try 2500"));
+    relay expect_gone(t, raw by_name("Entry 5000"));
+    relay expect_count(t, raw by_text("Entry 499"), 11i64);
+    // The best of twenty, for the machine may have something else to do
+    int64:least = 9223372036854775807i64;
+    int64:i = 0i64;
+    while (i < 20i64) decreases (20i64 - i) { int64:began = mono_now(); int64:n = raw how_many(t, raw by_name("Entry 4321")); int64:took = mono_now() - began; if ((n == 1i64) && (took < least)) { least = took; } i = i + 1i64; }
+    relay expect(t, least < 2000000i64, `one of 5000 things was found after &{least} ns`);
+    Result<NIL>:e = click(t, @r, raw by_role(Role.Button, "Same"));
+    if (e.is_error) { relay expect(t, e.err == ETuiAmbiguous, "two with one name aren't one"); }
+    string:said = raw owned(t.said[0i64...t.said.count]);
+    relay was_blamed(t, e.is_error, "2 of them are there");
+    relay expect(t, raw has_part(string_bytes(said), string_bytes("1. button \"Same\"")), "the first is named");
+    relay expect(t, raw has_part(string_bytes(said), string_bytes("2. button \"Same\"")), "and the second");
+    Result<NIL>:none = click(t, @r, raw by_role(Role.Button, "Sane"));
+    if (none.is_error) { relay expect(t, none.err == ETuiNotFound, "one that isn't there isn't found"); }
+    relay was_blamed(t, none.is_error, "what is there instead");
+    relay bring_into_view(t, @r, raw the_nth(raw by_role(Role.Button, "Same"), 2i64));
+    relay do_deed(t, @r, raw the_nth(raw by_role(Role.Button, "Same"), 2i64), AccessDeed.Press, 0i64, 0i64, "");
+    relay expect(t, r.hit == 2i64, `the &{r.hit}. was pressed`);
+    drop r.ends();
+    pass NIL;
+};
+func:scrolled = int64(Tester->:t, Room->:r) never fails { Placed:p = raw place_of(@t.ui, r.b); pass p.scroll_y; };
+// The same things are met at each scale, and the same numbers come out
+async func:scales = NIL(Tester->:t) {
+    fixed int64[6]:SCALES = [120i64, 150i64, 180i64, 240i64, 90i64, 360i64];
+    int64:first = 0i64;
+    int64:s = 0i64;
+    while (s < 6i64) decreases (6i64 - s) {
+        t.config.scale_120 = SCALES[s];
+        t.config.height = 460i64;
+        Room:r = raw room(GRID);
+        drop begin(t, @r);
+        relay (await settle(t, @r));
+        int64:cell = 1i64;
+        while (cell <= 12i64) decreases (13i64 - cell) {
+            string:name = `Cell &{cell}`;
+            int64:n = raw node_of_key(@t.ui, relay find_key(t, raw by_role(Role.Button, name)));
+            UiNode:q = t.ui.nodes[n];
+            // Also a pixel inside of each corner
+            fixed int64[10]:AT = [q.width / 2i64, q.height / 2i64, 96i64, 96i64, q.width - 96i64, 96i64, 96i64, q.height - 96i64, q.width - 96i64, q.height - 96i64];
+            int64:k = 0i64;
+            while (k < 5i64) decreases (5i64 - k) { r.hit = 0i64; drop click_at(t, @r, raw spot(t, q.x + AT[2i64 * k], q.y + AT[(2i64 * k) + 1i64]), BUTTON_LEFT); relay expect(t, r.hit == cell, `at &{SCALES[s] * 5i64 / 6i64} % place &{k} of cell &{cell} meets &{r.hit}`); k = k + 1i64; }
+            // And beside it there is none
+            r.hit = 0i64;
+            drop click_at(t, @r, raw spot(t, q.x + q.width + 224i64, q.y + (q.height / 2i64)), BUTTON_LEFT);
+            relay expect(t, r.hit == 0i64, `beside cell &{cell} is &{r.hit}`);
+            cell = cell + 1i64;
+        }
+        relay drag_by(t, @r, raw by_role(Role.Slider, "Size"), 60i64, 0i64);
+        int64:value = r.value;
+        relay wheel_over(t, @r, raw by_role(Role.Label, "Line 1"), 0i64, -60i64);
+        relay (await settle(t, @r));
+        int64:down = raw scrolled(t, @r);
+        relay expect(t, down > 0i64, "the wheel has moved the list");
+        if (s == 0i64) { first = (value * 1000000i64) + down; }
+        relay expect(t, (value * 1000000i64) + down == first, `at &{SCALES[s] * 5i64 / 6i64} % the slider is at &{value} and the list at &{down}, and the first time it was &{first}`);
+        drop r.ends();
+        s = s + 1i64;
+    }
+    pass NIL;
+};
+func:expect_code = NIL(Tester->:t, Room->:r, string:text, int64:anchor, int64:at) {
+    List<uint8>:b = raw list_init::<uint8>(256i64);
+    drop rope_copy(@r.code.rope, 0i64, raw rope_length(@r.code.rope), @b);
+    Selection:s = raw main_selection(@r.code);
+    string:now = raw text_of(b[0i64...b.count]);
+    relay expect(t, raw same_text(b[0i64...b.count], string_bytes(text)), `the text is "&{now}" and not "&{text}"`);
+    relay expect(t, (s.anchor == anchor) && (s.at == at), `chosen is &{s.anchor} to &{s.at}, and not &{anchor} to &{at}`);
+    pass NIL;
+};
+async func:writing = NIL(Tester->:t) {
+    Room:r = raw room(CODE);
+    drop begin(t, @r);
+    relay (await settle(t, @r));
+    drop type_in(t, @r, "one two\nthree");
+    relay expect_code(t, @r, "one two\nthree", 13i64, 13i64);
+    relay press(t, @r, "Shift+Home");
+    relay expect_code(t, @r, "one two\nthree", 13i64, 8i64);
+    relay press(t, @r, "Ctrl+X");
+    relay expect_code(t, @r, "one two\n", 8i64, 8i64);
+    relay expect_clipboard(t, "three");
+    relay press(t, @r, "Ctrl+Home");
+    relay press(t, @r, "Ctrl+Shift+Right");
+    relay press(t, @r, "Ctrl+V");
+    relay expect(t, (raw rope_length(@r.code.rope)) < 14i64, "the word is replaced");
+    relay press(t, @r, "Ctrl+A");
+    relay press(t, @r, "Delete");
+    relay expect_code(t, @r, "", 0i64, 0i64);
+    drop fill_clipboard(t, @r, "from elsewhere\nzwei");
+    relay press(t, @r, "Ctrl+V");
+    relay expect_code(t, @r, "from elsewhere\nzwei", 19i64, 19i64);
+    relay press(t, @r, "Ctrl+Z");
+    relay expect_code(t, @r, "", 0i64, 0i64);
+    relay (await settle(t, @r));
+    relay (await audit(t, @r));
+    drop r.ends();
+    pass NIL;
+};
+// What an input method does before a word is there, and how it ends: with the word, or with nothing
+async func:composing = NIL(Tester->:t) {
+    Room:r = raw room(CODE);
+    drop begin(t, @r);
+    relay (await settle(t, @r));
+    drop type_in(t, @r, "a b");
+    relay press(t, @r, "Left");
+    drop compose(t, @r, "に", 3i64);
+    relay (await pump(t, @r));
+    relay expect_code(t, @r, "a b", 2i64, 2i64);
+    drop compose(t, @r, "にほ", 6i64);
+    drop compose(t, @r, "にほん", 9i64);
+    relay (await pump(t, @r));
+    uint64:while_composing = t.hash;
+    drop commit(t, @r, "日本");
+    relay (await pump(t, @r));
+    relay expect(t, t.hash != while_composing, "the word looks different");
+    relay expect_code(t, @r, "a 日本b", 8i64, 8i64);
+    drop compose(t, @r, "ご", 3i64);
+    drop compose(t, @r, "", 0i64);
+    relay expect_code(t, @r, "a 日本b", 8i64, 8i64);
+    drop compose(t, @r, "go", 2i64);
+    drop give_up_composing(t, @r);
+    relay expect_code(t, @r, "a 日本b", 8i64, 8i64);
+    relay press(t, @r, "Backspace");
+    relay expect_code(t, @r, "a 日b", 5i64, 5i64);
+    relay expect(t, t.held == 0i64, "nothing is held any more");
+    drop r.ends();
+    pass NIL;
+};
+// A key that is held comes again after half a second, 30 times a second
+async func:holding = NIL(Tester->:t) {
+    Room:r = raw room(CODE);
+    drop begin(t, @r);
+    relay (await settle(t, @r));
+    drop type_in(t, @r, "0123456789012345678901234567890123456789");
+    relay hold_key(t, @r, "Left", 400000i64);
+    relay expect_code(t, @r, "0123456789012345678901234567890123456789", 39i64, 39i64);
+    relay (await settle(t, @r));
+    relay hold_key(t, @r, "Left", 1000000i64);
+    relay (await settle(t, @r));
+    Selection:s = raw main_selection(@r.code);
+    relay expect(t, (s.at >= 21i64) && (s.at <= 23i64), `the caret is at &{s.at}`);
+    fixed string[3]:ODD = ["Ctrl+", "Nothing", ""];
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) { Result<NIL>:e = press(t, @r, ODD[i]); relay was_blamed(t, e.is_error, "key"); i = i + 1i64; }
+    drop r.ends();
+    pass NIL;
+};
+// Shift with a click chooses as far as there, also in a scenario, and what is held is part of the step
+async func:with_modifiers = NIL(Tester->:t) {
+    Room:r = raw room(CODE);
+    drop begin(t, @r);
+    relay (await settle(t, @r));
+    drop type_in(t, @r, "0123456789012345678901234567890123456789");
+    relay press(t, @r, "Home");
+    // Somewhere in the line: the caret goes there
+    Locator:l = raw the_only(Role.Code);
+    int64:n = relay find_node(t, @l);
+    Spot:s = raw spot(t, t.ui.nodes[n].x + (100i64 << 6i64), t.ui.nodes[n].y + (12i64 << 6i64));
+    drop click_at(t, @r, s, BUTTON_LEFT);
+    Selection:first = raw main_selection(@r.code);
+    relay expect(t, (first.at > 0i64) && (first.at < 20i64) && (first.anchor == first.at), `the caret is at &{first.at}`);
+    relay (await pump_us(t, @r, 1000000i64));
+    drop hold_mods(t, MOD_SHIFT);
+    drop click_at(t, @r, raw spot(t, s.x + (80i64 << 6i64), s.y), BUTTON_LEFT);
+    Selection:more = raw main_selection(@r.code);
+    relay expect(t, (more.anchor == first.at) && (more.at > first.at + 4i64), `&{more.anchor} to &{more.at} is chosen`);
+    relay expect(t, (t.trace.steps[t.trace.steps.count - 1i64].kind == STEP_UP) && (t.trace.steps[t.trace.steps.count - 1i64].c == MOD_SHIFT), "the trace says so");
+    drop hold_mods(t, 0i64);
+    relay (await pump_us(t, @r, 1000000i64));
+    drop click_at(t, @r, s, BUTTON_LEFT);
+    relay expect(t, (raw main_selection(@r.code)).anchor == first.at, "nobody holds Shift any more");
+    relay (await run_scenario(t, @r, "key Home\nholding Shift click code\n"));
+    Selection:told = raw main_selection(@r.code);
+    relay expect(t, (told.anchor == 0i64) && (told.at > 0i64) && (t.mods == 0i64), `&{told.anchor} to &{told.at} in the scenario`);
+    drop r.ends();
+    pass NIL;
+};
+// What lies under a dialog can't be used, and somebody says what is in the way
+async func:covered = NIL(Tester->:t) {
+    Room:r = raw room(FOOTER);
+    r.a = 0i64;
+    drop begin(t, @r);
+    Result<NIL>:e = click(t, @r, raw by_role(Role.Button, "Field"));
+    if (e.is_error) { relay expect(t, e.err == ETuiCovered, "it is covered"); }
+    relay was_blamed(t, e.is_error, "Footer");
+    drop r.ends();
+    pass NIL;
+};
+async func:dialog = NIL(Tester->:t) {
+    Room:r = raw room(DIALOG);
+    drop begin(t, @r);
+    relay click(t, @r, raw by_role(Role.Button, "Ask"));
+    relay (await settle(t, @r));
+    relay expect_seen(t, raw by_role(Role.Dialog, "Really?"));
+    Result<NIL>:e = click(t, @r, raw by_role(Role.Button, "Other"));
+    if (e.is_error) { relay expect(t, e.err == ETuiCovered, "what is behind a dialog is covered"); }
+    relay was_blamed(t, e.is_error, "Other");
+    relay click(t, @r, raw by_role(Role.Button, "Yes"));
+    relay expect_gone(t, raw the_only(Role.Dialog));
+    relay expect(t, r.n == 1i64, "it was answered");
+    relay (await settle(t, @r));
+    relay expect_focused(t, raw by_role(Role.Button, "Ask"));
+    drop r.ends();
+    pass NIL;
+};
+async func:fingers = NIL(Tester->:t) {
+    Room:r = raw room(GRID);
+    drop begin(t, @r);
+    relay (await settle(t, @r));
+    relay tap(t, @r, raw by_role(Role.Button, "Cell 7"));
+    relay expect(t, r.hit == 7i64, `a finger has met &{r.hit}`);
+    int64:n = raw node_of_key(@t.ui, relay find_key(t, raw by_role(Role.Label, "Line 3")));
+    Spot:s = raw middle_of(t, n);
+    drop finger_down(t, @r, s);
+    int64:i = 1i64;
+    while (i <= 6i64) decreases (7i64 - i) { drop finger_to(t, @r, Spot{ x: s.x, y: s.y - (i * 512i64) }); relay (await pump(t, @r)); i = i + 1i64; }
+    drop finger_up(t, @r);
+    relay (await settle(t, @r));
+    relay expect(t, (raw scrolled(t, @r)) > 0i64, "a finger has moved the list");
+    drop r.ends();
+    pass NIL;
+};
+// What a program reads in the background is there when the test says so, and what it shows until then can be seen
+async func:files = NIL(Tester->:t) {
+    string:path = `/dev/shm/npktest-ui-&{sys(39i64) ?| 0i64}.txt`;
+    buffer:b = buffer_new(300000i64);
+    relay expect(t, raw write_whole(string_bytes(path), b[0i64...300000i64], true), "the file can be written");
+    defer { discard(raw remove_file(string_bytes(path))); }
+    Room:r = raw room(FILES);
+    drop add_all(@r.path, string_bytes(path));
+    drop begin(t, @r);
+    relay (await settle(t, @r));
+    relay expect_there(t, raw by_role(Role.Label, "Nothing yet"));
+    relay click(t, @r, raw by_role(Role.Button, "Open"));
+    relay (await pump(t, @r));
+    relay expect_there(t, raw by_role(Role.Label, "Reading"));
+    relay expect(t, raw has_work(@r), "the file waits to be read");
+    relay (await let_work(t, @r));
+    relay expect_there(t, raw by_role(Role.Label, "300000 bytes"));
+    relay (await settle(t, @r));
+    // And settle does it by itself
+    relay click(t, @r, raw by_role(Role.Button, "Open"));
+    relay expect_there(t, raw by_role(Role.Label, "Reading"));
+    relay (await settle(t, @r));
+    relay expect_there(t, raw by_role(Role.Label, "300000 bytes"));
+    Trace:was = raw copy_trace(@t.trace);
+    drop r.start_over();
+    r.bytes = -1i64;
+    drop begin(t, @r);
+    relay (await play(t, @r, @was));
+    relay expect(t, t.trace.frames.count == was.frames.count, `&{t.trace.frames.count} frames, and there were &{was.frames.count}`);
+    int64:i = 0i64;
+    while (i < was.frames.count) decreases (was.frames.count - i) { relay expect(t, t.trace.frames[i].hash == was.frames[i].hash, `frame &{i + 1i64} is another one`); i = i + 1i64; }
+    drop list_clear(@r.path);
+    drop add_all(@r.path, string_bytes("/nowhere/at/all"));
+    relay click(t, @r, raw by_role(Role.Button, "Open"));
+    relay (await settle(t, @r));
+    relay expect_there(t, raw by_role(Role.Label, "It isn't there"));
+    drop r.ends();
+    pass NIL;
+};
+pub async func:run_input = NIL(Tester->:t, string:test) {
+    if (raw is_test(test, "input: many things")) { relay (await many_things(t)); }
+    else if (raw is_test(test, "input: scales")) { relay (await scales(t)); }
+    else if (raw is_test(test, "input: writing")) { relay (await writing(t)); }
+    else if (raw is_test(test, "input: composing")) { relay (await composing(t)); }
+    else if (raw is_test(test, "input: keys")) { relay (await holding(t)); }
+    else if (raw is_test(test, "input: modifiers")) { relay (await with_modifiers(t)); }
+    else if (raw is_test(test, "input: covered")) { relay (await covered(t)); }
+    else if (raw is_test(test, "input: dialog")) { relay (await dialog(t)); }
+    else if (raw is_test(test, "input: fingers")) { relay (await fingers(t)); }
+    else if (raw is_test(test, "input: files")) { relay (await files(t)); }
+    pass NIL;
+};

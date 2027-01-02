@@ -1,0 +1,250 @@
+mod:text_contrast;
+
+// Whether one can read what is in the window (WCAG 1.4.3, and 1.4.6 for AAA). The window is drawn a second time without its letters: that is what they are written on, whatever it is made of, and where both pictures differ is ink.
+use "../../../npkrender-scene/src/api/npkrender_scene_api.npk".{Scene, SceneCmd, SceneKind, PixelBox, SurfaceId, end_scene, read_surface};
+use "../../../npkgui/src/fonts/fonts.npk".{is_colour_font};
+use "../../../npkgui/src/ui/events.npk".{Role};
+use "../../../npkgui/src/ui/ui.npk".{UiNode, FOCUSES, OFF, HIDES};
+use "../../../npkgui/src/ui/ui_paint.npk".{paint_ui};
+use "../contracts/test_errors.npk".*;
+use "../contracts/test_types.npk".*;
+use "../harness/tester.npk".*;
+use "../harness/backends.npk".{surface_for, draw_on_surface};
+use "./contrast.npk".*;
+use "./frame_rules.npk".{around, node_waived, live_layer};
+
+pub fixed string:RULE_TEXT = "contrast-text";
+pub fixed string:RULE_SHAPES = "contrast-nontext";      // 1.4.11: only a warning, for what a shape means no machine knows
+fixed int64:STEPS = 2101i64;                    // one for each hundredth of a ratio
+func:lower = int64(int64:a, int64:b) pure never fails { pass is (a < b) : a : b; };
+func:higher = int64(int64:a, int64:b) pure never fails { pass is (a > b) : a : b; };
+func:color_at = uint32(buffer->:p, int64:i) never fails { uint8[]:b = (<-p)[4i64 * i...(4i64 * i) + 4i64]; pass ((b[2i64] => uint32) << 16u32) | ((b[1i64] => uint32) << 8u32) | (b[0i64] => uint32); };
+func:hex_color = string(uint32:c) never fails {
+    buffer:o = buffer_new(7i64);
+    o[0i64] = 35u8;
+    int64:i = 0i64;
+    while (i < 6i64) decreases (6i64 - i) { uint8:d = ((c >> ((20i64 - (4i64 * i)) =>! uint32)) & 15u32) =>! uint8; o[1i64 + i] = is (d < 10u8) : 48u8 + d : 87u8 + d; i = i + 1i64; }
+    fixed uint8[]:w = o[0i64...7i64];
+    pass string_concat(string_from_bytes(w.ptr, w.len), "");
+};
+struct:FontWeight = { int64:weight; bool:colour; };
+func:weight_of = FontWeight(Tester->:t, SceneCmd->:c) never fails {
+    int64:i = 0i64;
+    while (i < t.engines[0i64].fonts.instances.count) decreases (t.engines[0i64].fonts.instances.count - i) {
+        if ((t.engines[0i64].fonts.instances[i].font.i => int64) == c.font) { pass FontWeight{ weight: is (c.bold) : 700i64 : t.engines[0i64].fonts.instances[i].axes[0i64], colour: raw is_colour_font(@t.engines[0i64].fonts, i) }; }
+        i = i + 1i64;
+    }
+    pass FontWeight{ weight: is (c.bold) : 700i64 : 400i64, colour: false };
+};
+// Where its letters can be seen: from the first one to behind the last, and from above the tallest to below the deepest. The bounds of the command have room for any letter of the font on all sides, which is too much here
+func:cut_of = PixelBox(Scene->:s, SceneCmd->:c, int64:w, int64:h) never fails {
+    PixelBox:b = PixelBox{ x0: raw higher(c.bounds.x0, 0i64), y0: raw higher(c.bounds.y0, 0i64), x1: raw lower(c.bounds.x1, w), y1: raw lower(c.bounds.y1, h) };
+    int64:x0 = 1099511627776i64; int64:y0 = x0; int64:x1 = -x0; int64:y1 = -x0;
+    int64:i = c.from;
+    while ((i < c.from + c.count) && (i < s.glyphs.count)) decreases (c.from + c.count - i) {
+        int64:x = s.glyphs[i].x => int64;
+        int64:y = s.glyphs[i].y => int64;
+        x0 = raw lower(x0, x); y0 = raw lower(y0, y); x1 = raw higher(x1, x); y1 = raw higher(y1, y);
+        i = i + 1i64;
+    }
+    if (x1 >= x0) {
+        b = PixelBox{ x0: raw higher(b.x0, (x0 - (c.size / 4i64)) >> 6i64), y0: raw higher(b.y0, (y0 - ((c.size * 9i64) / 8i64)) >> 6i64),
+                      x1: raw lower(b.x1, (x1 + ((c.size * 5i64) / 4i64) + 63i64) >> 6i64), y1: raw lower(b.y1, (y1 + ((c.size * 3i64) / 8i64) + 63i64) >> 6i64) };
+    }
+    int64:k = c.clip;
+    while (k > 0i64) decreases k {
+        PixelBox:q = s.clips[k].box;
+        b = PixelBox{ x0: raw higher(b.x0, q.x0), y0: raw higher(b.y0, q.y0), x1: raw lower(b.x1, q.x1), y1: raw lower(b.y1, q.y1) };
+        int64:next = s.clips[k].parent;
+        k = is (next < k) : next : 0i64;
+    }
+    pass b;
+};
+// Whether a pixel is between what is behind a letter and the colour of the letter. Where it isn't, it belongs to another text beside this one
+func:is_its_ink = bool(uint32:seen, uint32:under, uint32:ink) pure never fails {
+    int64:toward = 0i64;
+    int64:length = 0i64;
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) {
+        uint32:at = (8i64 * i) =>! uint32;
+        int64:u = ((under >> at) & 255u32) => int64;
+        int64:d = (((ink >> at) & 255u32) => int64) - u;
+        toward = toward + (d * ((((seen >> at) & 255u32) => int64) - u));
+        length = length + (d * d);
+        i = i + 1i64;
+    }
+    if (length < 192i64) { toward = 0i64; length = 1i64; }
+    if ((toward < 0i64) || (toward > length + (length / 8i64))) { pass false; }
+    i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) {
+        uint32:at = (8i64 * i) =>! uint32;
+        int64:u = ((under >> at) & 255u32) => int64;
+        int64:d = (((ink >> at) & 255u32) => int64) - u;
+        int64:off = (((seen >> at) & 255u32) => int64) - u - ((d * toward) / length);
+        if ((off > 12i64) || (off < -12i64)) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+// The pixels that lie under a menu or a hint, whose own letters are there
+func:is_covered = bool(Tester->:t, int64:layer, int64:x, int64:y) never fails {
+    int64:l = layer + 1i64;
+    while (l < t.ui.layers.count) decreases (t.ui.layers.count - l) {
+        UiNode:n = t.ui.nodes[t.ui.layers[l].node];
+        int64:qx = (x * 7680i64) / t.ui.scale_120;
+        int64:qy = (y * 7680i64) / t.ui.scale_120;
+        if ((qx >= n.x - 64i64) && (qy >= n.y - 64i64) && (qx < n.x + n.width + 64i64) && (qy < n.y + n.height + 64i64)) { pass true; }
+        l = l + 1i64;
+    }
+    pass false;
+};
+#[derive(Copy)]
+struct:Worst = { bool:seen; int64:ratio; uint32:fore; uint32:back; int64:x; int64:y; };     // and where that is, in pixels
+// The lowest contrast that at least a hundredth of its ink has, and at least four pixels. Where no pixel is another with the letters than without them, they have the colour of what is behind them, or something lies over them
+func:worst_of = Worst(Tester->:t, PixelBox:b, uint32:color, int64:opacity, int64:layer, List<int64>->:steps) never fails {
+    Worst:w = Worst{ seen: false, ratio: 21000i64, fore: color & 16777215u32, back: 0u32, x: b.x0, y: b.y0 };
+    if ((b.x1 <= b.x0) || (b.y1 <= b.y0)) { pass w; }
+    int64:i = 0i64;
+    while (i < STEPS) decreases (STEPS - i) { (<-steps)[i] = 0i64; i = i + 1i64; }
+    int64:alpha = (((color >> 24u32) => int64) * opacity) / 255i64;
+    int64:ink = 0i64;
+    uint32:last = 4294967295u32;
+    int64:ratio = 0i64;
+    bool:above = layer + 1i64 < t.ui.layers.count;
+    bool:covered = false;
+    int64:y = b.y0;
+    while (y < b.y1) decreases (b.y1 - y) {
+        int64:x = b.x0;
+        while (x < b.x1) decreases (b.x1 - x) {
+            int64:at = (y * t.wide) + x;
+            uint32:under = raw color_at(@t.under, at);
+            uint32:seen = raw color_at(@t.pixels, at);
+            bool:ink_here = under != seen;
+            if (ink_here) { ink_here = raw is_its_ink(seen, under, raw laid_over(color, under, alpha)); }
+            if (ink_here && above) { ink_here = !(raw is_covered(t, layer, x, y)); covered = covered || !ink_here; }
+            if (ink_here) {
+                if (under != last) { last = under; ratio = raw ratio_of(raw laid_over(color, under, alpha), under); }
+                int64:k = ratio / 10i64;
+                (<-steps)[k] = (<-steps)[k] + 1i64;
+                ink = ink + 1i64;
+                if (ratio < w.ratio) { w.ratio = ratio; w.back = under; w.fore = raw laid_over(color, under, alpha); w.x = x; w.y = y; }
+            }
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    if ((ink == 0i64) && above) { covered = covered || (raw is_covered(t, layer, (b.x0 + b.x1) / 2i64, (b.y0 + b.y1) / 2i64)); }
+    if (covered && (ink == 0i64)) { pass w; }
+    if (ink == 0i64) {
+        uint32:middle = raw color_at(@t.under, (((b.y0 + b.y1) / 2i64) * t.wide) + ((b.x0 + b.x1) / 2i64));
+        int64:r = raw ratio_of(raw laid_over(color, middle, alpha), middle);
+        if (r < 1100i64) { pass Worst{ seen: true, ratio: r, fore: raw laid_over(color, middle, alpha), back: middle, x: (b.x0 + b.x1) / 2i64, y: (b.y0 + b.y1) / 2i64 }; }
+        pass w;
+    }
+    int64:enough = raw higher(4i64, ink / 100i64);
+    int64:sum = 0i64;
+    i = 0i64;
+    while ((i < STEPS) && (sum < enough)) decreases (STEPS - i) { sum = sum + (<-steps)[i]; i = i + 1i64; }
+    w.seen = sum >= enough;
+    // The ratio of a step is lost to its hundredth: only one that is as low as the lowest of all is exact
+    if (w.ratio / 10i64 < i - 1i64) { w.ratio = (i - 1i64) * 10i64; }
+    pass w;
+};
+// The same picture without its text. False when there is no picture
+async func:draw_plain = NIL(Tester->:t) {
+    SurfaceId:own = relay (await surface_for(t, t.plain_on, t.wide, t.high, true));
+    t.plain_on = own;
+    drop paint_ui(@t.ui, @t.plain, t.wide, t.high);
+    int64:i = 0i64;
+    while (i < t.plain.cmds.count) decreases (t.plain.cmds.count - i) {
+        if (t.plain.cmds[i].kind == SceneKind.Glyphs) { t.plain.cmds[i].count = 0i64; t.plain.cmds[i].key = t.plain.cmds[i].key ^ 4611686018427387905u64; }
+        i = i + 1i64;
+    }
+    discard(raw end_scene(@t.plain));
+    bool:fresh = relay (await draw_on_surface(t, own, @t.plain));
+    if (fresh || (t.under.len != t.pixels.len)) {
+        if (t.under.len != t.pixels.len) { t.under = buffer_new(t.pixels.len); }
+        bool:there = relay (await read_surface(raw renderer_of(t), own, t.under[0i64...t.under.len]));
+        if (!there) { drop blame(t, "renderer", "a picture can't be read back"); fail ETuiRenderer; }
+    }
+    pass NIL;
+};
+func:name_it = string(Tester->:t, int64:node) never fails {
+    if (node < 0i64) { pass "a text"; }
+    int64:k = is (t.ui.nodes[node].role == Role.None) : raw around(t, node) : node;
+    pass `&{raw called(t, k)}, &{raw where_of(t, node)}`;
+};
+// False when some of it can't be read
+pub async func:look_at_text = bool(Tester->:t) {
+    if (!t.config.draws || (t.frames == 0i64) || (t.config.backend == Backend.Lavapipe)) { pass true; }
+    relay (await draw_plain(t));
+    List<int64>:steps = raw list_init::<int64>(STEPS);
+    int64:i = 0i64;
+    while (i < STEPS) decreases (STEPS - i) { drop list_push(@steps, 0i64); i = i + 1i64; }
+    List<int64>:opacity = raw list_init::<int64>(8i64);
+    drop list_push(@opacity, 255i64);
+    bool:good = true;
+    int64:live = raw live_layer(@t.ui);
+    int64:told = -1i64;
+    i = 0i64;
+    while (i < t.scene.cmds.count) decreases (t.scene.cmds.count - i) {
+        SceneCmd:c = t.scene.cmds[i];
+        i = i + 1i64;
+        if ((c.kind == SceneKind.Layer) || (c.kind == SceneKind.Mask)) { drop list_push(@opacity, is (c.kind == SceneKind.Layer) : (opacity[opacity.count - 1i64] * c.opacity) / 255i64 : 255i64); continue; }
+        if (c.kind == SceneKind.Pop) { if (opacity.count > 1i64) { drop list_truncate(@opacity, opacity.count - 1i64); } continue; }
+        if (c.kind != SceneKind.Glyphs) { continue; }
+        int64:node = is ((c.node > 0i64) && (c.node <= t.ui.nodes.count)) : c.node - 1i64 : -1i64;
+        int64:layer = is (node >= 0i64) : t.ui.nodes[node].layer : 0i64;
+        // What can't be used just now needs no contrast
+        if (layer < live) { continue; }
+        if (node >= 0i64) { if (raw is_off(t, node)) { continue; } }
+        FontWeight:f = raw weight_of(t, @c);
+        if (f.colour) { continue; }
+        Worst:w = raw worst_of(t, raw cut_of(@t.scene, @c, t.wide, t.high), c.color, opacity[opacity.count - 1i64], layer, @steps);
+        int64:size = (c.size * 120i64) / t.ui.scale_120;
+        bool:large = raw is_large_text(size, f.weight);
+        int64:needs = raw needed_for(large, t.config.level == WcagLevel.AAA);
+        if (w.seen && (w.ratio < needs) && (node != told)) {
+            bool:excused = false;
+            if (node >= 0i64) { excused = raw node_waived(t, RULE_TEXT, node); }
+            if (!excused) {
+                told = node;
+                good = false;
+                drop blame(t, RULE_TEXT, `&{RULE_TEXT} (&{is (t.config.level == WcagLevel.AAA) : "1.4.6" : "1.4.3"}): &{raw name_it(t, node)}, has &{raw as_ratio(w.ratio)} and needs &{raw as_ratio(needs)}: &{raw hex_color(w.fore)} on &{raw hex_color(w.back)}, at &{w.x}, &{w.y} of the picture`);
+            }
+        }
+    }
+    pass good;
+};
+func:is_off = bool(Tester->:t, int64:node) never fails { int64:k = node; while (k >= 0i64) decreases (k + 1i64) { if ((t.ui.nodes[k].flags & (OFF | HIDES)) != 0i64) { pass true; } k = t.ui.nodes[k].parent; } pass false; };
+// What is known by its edge, and not by a text or a picture in it
+func:needs_edge = bool(Role:r) pure never fails { pass (r == Role.TextBox) || (r == Role.TextArea) || (r == Role.SearchBox) || (r == Role.ComboBox) || (r == Role.SpinButton) || (r == Role.CheckBox) || (r == Role.Switch) || (r == Role.RadioButton) || (r == Role.Slider); };
+// A border or a fill of its own next to what is just outside of it: 3:1 on some side
+pub func:look_at_shapes = NIL(Tester->:t) never fails {
+    if (!t.config.draws || (t.frames == 0i64)) { pass NIL; }
+    int64:live = raw live_layer(@t.ui);
+    int64:i = 0i64;
+    while (i < t.ui.nodes.count) decreases (t.ui.nodes.count - i) {
+        UiNode:n = t.ui.nodes[i];
+        bool:has = ((n.line >> 24u32) != 0u32) || ((n.back >> 24u32) != 0u32);
+        if ((n.layer >= live) && (raw needs_edge(n.role)) && ((n.flags & FOCUSES) != 0i64) && ((n.flags & (OFF | HIDES)) == 0i64) && has && (n.width > 0i64) && (n.height > 0i64)) {
+            int64:best = 0i64;
+            int64:side = 0i64;
+            while (side < 4i64) decreases (4i64 - side) {
+                int64:x = is (side == 0i64) : n.x - 96i64 : (is (side == 1i64) : n.x + n.width + 96i64 : n.x + (n.width / 2i64));
+                int64:y = is (side == 2i64) : n.y - 96i64 : (is (side == 3i64) : n.y + n.height + 96i64 : n.y + (n.height / 2i64));
+                int64:px = (x * t.ui.scale_120) / 7680i64;
+                int64:py = (y * t.ui.scale_120) / 7680i64;
+                if ((x >= 0i64) && (y >= 0i64) && (px < t.wide) && (py < t.high) && (x >= n.seen.x0) && (x < n.seen.x1) && (y >= n.seen.y0) && (y < n.seen.y1)) {
+                    uint32:out = raw color_at(@t.pixels, (py * t.wide) + px);
+                    if ((n.line >> 24u32) != 0u32) { best = raw higher(best, raw ratio_of(raw laid_over(n.line, out, (n.line >> 24u32) => int64), out)); }
+                    if ((n.back >> 24u32) != 0u32) { best = raw higher(best, raw ratio_of(raw laid_over(n.back, out, (n.back >> 24u32) => int64), out)); }
+                }
+                side = side + 1i64;
+            }
+            if ((best > 0i64) && (best < SHAPES) && !(raw node_waived(t, RULE_SHAPES, i))) { drop warn(t, `&{RULE_SHAPES} (1.4.11): the edge of &{raw called(t, i)}, &{raw where_of(t, i)}, has &{raw as_ratio(best)} and not 3:1`); }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};

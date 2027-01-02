@@ -1,0 +1,162 @@
+mod:pump;
+
+// Time, as a test moves it. Nothing happens by itself: whatever a program waits for comes when the clock is told to go on, in the same order on every machine.
+//
+// At one moment first what time itself does, then what a test has put there, and then the frame. Frame k is at k / refresh_hz seconds, counted from the beginning, so that nothing adds up.
+use "../../../npkgui/src/app/program.npk".{Program};
+use "../../../npkgui/src/ui/ui.npk".{UiWake};
+use "../../../npkgui/src/ui/ui_paint.npk".{next_blink};
+use "../a11y_audit/frame_rules.npk".{look_at_rules};
+use "../contracts/test_errors.npk".*;
+use "../contracts/test_types.npk".*;
+use "../fuzz_replay/kept_frames.npk".{keep_frame, show_frame};
+use "./backends.npk".{draw_window};
+use "./tester.npk".*;
+use "./steps.npk".*;
+use "./work.npk".{has_work, let_work};
+
+func:frame_time = int64(int64:k, int64:hz) pure never fails { pass (k * 1000000i64) / hz; };
+// The first frame that isn't before `us`
+pub func:frame_from = int64(int64:us, int64:hz) never fails {
+    int64:k = (us * hz) / 1000000i64;
+    int64:turns = 3i64;
+    while ((turns > 0i64) && ((raw frame_time(k, hz)) < us)) decreases turns { turns = turns - 1i64; k = k + 1i64; }
+    pass (raw frame_time(k, hz));
+};
+func:in_us = int64(int64:ns) pure never fails { pass (ns - CLOCK_BEGINS + 999i64) / 1000i64; };
+func:later_of = int64(int64:a, int64:b) pure never fails { pass is (a > b) : a : b; };
+// When the window wants to be drawn, or -1
+func:frame_due = int64(Tester->:t) never fails {
+    int64:hz = t.config.refresh_hz;
+    int64:next = raw frame_from(raw later_of(t.now_us, t.drawn_us + 1i64), hz);
+    if (t.dirty) { pass next; }
+    int64:at = -1i64;
+    if (t.ui.wake_at >= 0i64) { at = raw in_us(t.ui.wake_at); }
+    int64:blink = raw next_blink(@t.ui, CLOCK_BEGINS + (t.drawn_us * 1000i64));
+    if (blink >= 0i64) { int64:b = raw in_us(blink); if ((at < 0i64) || (b < at)) { at = b; } }
+    pass is (at < 0i64) : -1i64 : raw later_of(raw frame_from(raw later_of(at, 0i64), hz), next);
+};
+func:sooner = int64(int64:a, int64:b) pure never fails { pass is (a < 0i64) : b : (is (b < 0i64) : a : (is (a < b) : a : b)); };
+func:next_event = int64(Tester->:t) never fails {
+    int64:at = raw rests_until_us(t);
+    int64:k = raw next_later(t);
+    if (k >= 0i64) { at = raw sooner(at, t.later[k].step.at_us); }
+    pass is (at < 0i64) : -1i64 : raw later_of(at, t.now_us);
+};
+// The window is described once more, if something has moved, then drawn, and looked at with the rules that count for each frame
+async func:make_frame<P: Program> = NIL(Tester->:t, P->:p) {
+    bool:moves = (t.ui.wake_at >= 0i64) && (t.ui.wake_at <= t.ui.now);
+    if (moves || t.ui.again) { drop view_again(t, p); }
+    if (t.config.draws) { relay (await draw_window(t)); }
+    t.dirty = false;
+    t.drawn_us = t.now_us;
+    t.frames = t.frames + 1i64;
+    drop list_push(@t.trace.frames, FrameMark{ at_us: t.now_us, step: t.trace.steps.count, hash: t.hash });
+    if (t.config.keeps_frames && t.config.draws) { drop keep_frame(t); }
+    drop show_frame(t);
+    if (t.config.rules) { relay look_at_rules(t); }
+    relay no_trouble(t);
+    pass NIL;
+};
+// What went wrong without anybody to hear of it, as in a click that no function of a test has failed for
+func:no_trouble = NIL(Tester->:t) { if (t.rule.count == 0i64) { pass NIL; } if (t.rule[0i64] == 114u8) { fail ETuiTaskRunaway; } fail ETuiExpected; };
+// Everything that happens up to `target`. With `before_frame` a frame that is due just then isn't drawn yet
+async func:advance<P: Program> = NIL(Tester->:t, P->:p, int64:target, bool:before_frame) {
+    while (true) unbounded {
+        int64:event = raw next_event(t);
+        int64:frame = raw frame_due(t);
+        int64:due = raw sooner(event, frame);
+        if ((due < 0i64) || (due > target)) { break; }
+        drop set_clock(t, due);
+        if (event == due) {
+            if ((raw rests_until_us(t)) >= 0i64) { if ((raw rests_until_us(t)) <= due) { drop let_rest(t, p); continue; } }
+            drop hand_next(t, p);
+            continue;
+        }
+        if (before_frame && (due == target)) { break; }
+        relay (await make_frame(t, p));
+    }
+    drop set_clock(t, target);
+    pass NIL;
+};
+// The same, and the time that has passed is in the trace, also when a frame has failed on the way
+async func:go_on<P: Program> = NIL(Tester->:t, P->:p, int64:target, bool:before_frame) {
+    Result<NIL>:e = await advance(t, p, target, before_frame);
+    if (e.is_error) { drop trace_time(t, false); relay e; }
+    pass NIL;
+};
+func:in_range = NIL(Tester->:t, int64:target) {
+    if ((target < t.now_us) || (target > t.config.most_virtual_us)) { drop blame(t, "clock", `the clock can't go from &{t.now_us} us to &{target} us: the test ends at &{t.config.most_virtual_us}`); fail ETuiClockRange; }
+    pass NIL;
+};
+// Lets so many microseconds pass, and draws a frame whenever one is due
+pub async func:pump_us<P: Program> = NIL(Tester->:t, P->:p, int64:us) {
+    if (us > t.config.most_virtual_us) { relay in_range(t, t.config.most_virtual_us + 1i64); }
+    relay in_range(t, t.now_us + us);
+    relay (await go_on(t, p, t.now_us + us, false));
+    drop trace_time(t, false);
+    pass NIL;
+};
+// What a trace says of time. `before_frame`: what comes next comes before the frame of the moment that is reached then
+pub async func:pass_time<P: Program> = NIL(Tester->:t, P->:p, int64:us, bool:before_frame) {
+    if ((us > t.config.most_virtual_us) || (us < 0i64)) { relay in_range(t, t.config.most_virtual_us + 1i64); }
+    relay in_range(t, t.now_us + us);
+    relay (await go_on(t, p, t.now_us + us, before_frame));
+    drop trace_time(t, before_frame);
+    pass NIL;
+};
+// Up to the next frame, which is drawn whether anything is different or not
+pub async func:pump<P: Program> = NIL(Tester->:t, P->:p) {
+    drop trace_time(t, false);
+    int64:target = raw frame_from(raw later_of(t.now_us, t.drawn_us + 1i64), t.config.refresh_hz);
+    relay in_range(t, target);
+    relay (await go_on(t, p, target, true));
+    UiStep:s = raw plain_step(STEP_FRAME);
+    t.atom = t.atom + 1i64;
+    drop trace_step(t, s, string_bytes(""));
+    t.traced_us = t.now_us;
+    t.early = false;
+    relay (await make_frame(t, p));
+    pass NIL;
+};
+// Nothing is left that happens by itself but what never ends: a bar that goes round and round, and the blinking of the caret
+pub func:is_settled = bool(Tester->:t) never fails {
+    if (t.dirty || t.ui.again || ((raw next_event(t)) >= 0i64)) { pass false; }
+    int64:i = 0i64;
+    while (i < t.ui.wakes.count) decreases (t.ui.wakes.count - i) { if (!t.ui.wakes[i].always) { pass false; } i = i + 1i64; }
+    pass true;
+};
+func:say_pending = NIL(Tester->:t) never fails {
+    int64:i = 0i64;
+    while (i < t.ui.wakes.count) decreases (t.ui.wakes.count - i) {
+        UiWake:w = t.ui.wakes[i];
+        i = i + 1i64;
+        if (w.always) { continue; }
+        int64:in_ms = (w.at - t.ui.now) / 1000000i64;
+        if (in_ms <= 0i64) { drop say(t, `    &{raw called_key(t, w.key)} moves`); } else { drop say(t, `    &{raw called_key(t, w.key)} waits for &{in_ms} ms`); }
+    }
+    int64:k = raw next_later(t);
+    if (k >= 0i64) { drop say(t, `    something that the test does at &{t.later[k].step.at_us} us`); }
+    pass NIL;
+};
+// Frame after frame until nothing moves any more and nothing is left to do in the background: how many there were. What still does after `most_us` microseconds is named, for it's either too slow or never ends
+pub async func:settle_within<P: Program> = int64(Tester->:t, P->:p, int64:most_us) {
+    int64:stop = t.now_us + most_us;
+    relay in_range(t, stop);
+    int64:before = t.frames;
+    while (true) unbounded {
+        if (raw has_work(p)) { relay (await let_work(t, p)); relay no_trouble(t); }
+        if (raw is_settled(t)) { break; }
+        int64:due = raw sooner(raw next_event(t), raw frame_due(t));
+        if ((due < 0i64) || (due > stop)) {
+            drop look_around(t);
+            drop blame(t, "settle", `the window isn't still after &{most_us / 1000i64} ms:`);
+            drop say_pending(t);
+            fail ETuiSettleTimeout;
+        }
+        relay (await go_on(t, p, due, false));
+    }
+    drop trace_time(t, false);
+    pass t.frames - before;
+};
+pub fixed int64:SETTLE_US = 10000000i64;

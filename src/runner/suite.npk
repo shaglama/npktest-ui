@@ -1,0 +1,145 @@
+mod:suite;
+
+// A suite is a program of its own: a list of tests with their names, and a function that runs one of them.
+//
+//     struct:Mine = { int64:none; };
+//     impl:Mine:Suite = {
+//         func:name = string(Mine->:self) never fails { pass "mine"; };
+//         func:tests = string(Mine->:self) never fails { pass "counts\nlooks as before"; };
+//         async func:run = NIL(Mine->:self, Tester->:t, string:test) {
+//             if (raw is_test(test, "counts")) { relay (await counts(t)); }
+//             ...
+//         };
+//     };
+//     async func:main = int32(cstring[]:args) { Mine:m = Mine{ none: 0i64 }; int32:code = raw (await run_suite(@m, args)); exit code; };
+//
+// Each test has a process of its own, so that one that crashes or never ends is one test that has failed, and nothing else.
+use "../../../npkgui/src/system/os_files.npk".{add_all, same_text, answer_of};
+use "../contracts/test_types.npk".*;
+use "../fuzz_replay/report.npk".{write_failure, file_name_of};
+use "../harness/backends.npk".{end_drawing};
+use "../harness/tester.npk".*;
+use "../store/words.npk".*;
+use "./options.npk".{Options};
+
+pub trait:Suite = {
+    func:name = string(Self->:self) never fails;
+    func:tests = string(Self->:self) never fails;                           // a name in each line
+    async func:run = NIL(Self->:self, Tester->:t, string:test);
+};
+pub func:is_test = bool(string:test, string:name) never fails { pass (raw same_text(string_bytes(test), string_bytes(name))); };
+
+#[derive(Copy)]
+pub enum:Ending = { Passed; Failed; Skipped; Crashed; TimedOut; };
+pub func:ending_word = string(Ending:e) never fails {
+    pick (e) { (Ending.Passed) { pass "passed"; }, (Ending.Failed) { pass "failed"; }, (Ending.Skipped) { pass "skipped"; }, (Ending.Crashed) { pass "crashed"; }, (Ending.TimedOut) { pass "timed out"; } }
+};
+pub struct:Outcome = {
+    string:test; Ending:ending;
+    int64:frames; int64:virtual_us; int64:real_ms;
+    List<uint8>:rule; List<uint8>:said; List<uint8>:warned; List<uint8>:asked;
+    List<uint8>:printed;                        // what the program itself has written
+};
+pub func:no_outcome = Outcome(string:test) never fails {
+    pass Outcome{ test: string_concat(test, ""), ending: Ending.Crashed, frames: 0i64, virtual_us: 0i64, real_ms: 0i64, rule: raw list_init::<uint8>(1i64), said: raw list_init::<uint8>(1i64), warned: raw list_init::<uint8>(1i64), asked: raw list_init::<uint8>(1i64), printed: raw list_init::<uint8>(1i64) };
+};
+fixed int64:SYS_WRITE = 1i64;
+pub func:print_to = NIL(int64:file, fixed uint8[]:b) never fails {
+    int64:done = 0i64;
+    while (done < b.len) decreases (b.len - done) { fixed uint8[]:left = b[done...b.len]; int64:n = raw answer_of(sys(SYS_WRITE, file, left.ptr =>! uint8->, left.len)); if (n <= 0i64) { break; } done = done + n; }
+    pass NIL;
+};
+
+// --- One test, in the process that it has for itself
+func:prepare = NIL(Tester->:t, Options->:o, string:suite, string:test) never fails {
+    t.suite = string_concat(suite, "");
+    t.test = string_concat(test, "");
+    t.folder = string_concat(o.goldens, "");
+    t.updates = o.updates;
+    t.config.backend = o.backend;
+    t.config.level = o.level;
+    t.config.keeps_frames = o.keeps_frames;
+    if (o.seeded) { t.config.seed = o.seed; }
+    pass NIL;
+};
+func:put_list = NIL(List<uint8>->:o, List<uint8>->:l) never fails { string:n = `&{l.count}&{"\n"}`; drop add_all(o, string_bytes(n)); drop add_all(o, (<-l)[0i64...l.count]); pass NIL; };
+// What the runner reads at the end of what the process has written: a line with a mark that no text begins with, and then four texts, each with its length before it
+pub fixed string:MARK = "\x01npktest-ui 1 ";
+func:put_outcome = List<uint8>(Tester->:t, Ending:e) never fails {
+    List<uint8>:o = raw list_init::<uint8>(256i64);
+    string:head = `&{MARK}&{e =>! int64} &{t.frames} &{t.now_us}&{"\n"}`;
+    drop add_all(@o, string_bytes(head));
+    drop put_list(@o, @t.rule);
+    drop put_list(@o, @t.said);
+    drop put_list(@o, @t.warned);
+    drop put_list(@o, @t.asked);
+    pass move(o);
+};
+func:ending_of = Ending(Tester->:t, bool:wrong) never fails {
+    if (!wrong && (t.rule.count == 0i64)) { pass Ending.Passed; }
+    pass is (raw same_text(t.rule[0i64...t.rule.count], string_bytes("skipped"))) : Ending.Skipped : Ending.Failed;
+};
+func:close_up = Ending(Tester->:t, Options->:o, bool:wrong) never fails {
+    if (wrong && (t.rule.count == 0i64)) { drop blame(t, "error", "a function that was called has failed, and nothing says why"); }
+    Ending:e = raw ending_of(t, wrong);
+    if (e == Ending.Failed) {
+        bool:kept = raw write_failure(t, o.results);
+        string:name = raw file_name_of(t.suite, t.test);
+        drop say(t, is (kept) : `    what has happened is in &{o.results}/&{name}.md and .npkreplay` : `    &{o.results} can't be written to, so that nothing else is known`);
+    }
+    pass e;
+};
+pub async func:run_here<S: Suite> = Ending(S->:s, Tester->:t, Options->:o, string:test) {
+    string:suite = raw s.name();
+    drop prepare(t, o, suite, test);
+    Result<NIL>:e = await s.run(t, test);
+    Ending:end_now = raw close_up(t, o, e.is_error);
+    Result<NIL>:z = await end_drawing(t);
+    if (z.is_error) { }
+    pass end_now;
+};
+pub func:tell_runner = NIL(Tester->:t, Ending:e) never fails { List<uint8>:o = raw put_outcome(t, e); drop print_to(1i64, o[0i64...o.count]); pass NIL; };
+
+// --- And what the runner makes of it
+func:text_part = int64(List<uint8>->:into, fixed uint8[]:b, int64:at) never fails {
+    int64:stop = raw line_stop(b, at);
+    Number:n = raw number_of(b[at...stop]);
+    if (!n.good || (stop >= b.len) || (n.value < 0i64) || (n.value > b.len - stop - 1i64)) { pass -1i64; }
+    drop add_all(into, b[(stop + 1i64)...(stop + 1i64 + n.value)]);
+    pass stop + 1i64 + n.value;
+};
+// The last mark in it, or -1
+func:mark_in = int64(fixed uint8[]:b) never fails {
+    fixed uint8[]:m = string_bytes(MARK);
+    int64:i = b.len - m.len;
+    while (i >= 0i64) decreases (i + 1i64) { if (b[i] == 1u8) { if (raw begins_with(b[i...b.len], m)) { pass i; } } i = i - 1i64; }
+    pass -1i64;
+};
+// False when the process has ended without saying what came of it
+pub func:read_outcome = bool(Outcome->:o, fixed uint8[]:b) never fails {
+    int64:at = raw mark_in(b);
+    if (at < 0i64) { drop add_all(@o.printed, b); pass false; }
+    drop add_all(@o.printed, b[0i64...at]);
+    int64:from = at + string_bytes(MARK).len;
+    int64:stop = raw line_stop(b, from);
+    int64[3]:n = [];
+    int64:k = 0i64;
+    int64:i = from;
+    while (i <= stop) decreases (stop + 1i64 - i) {
+        bool:over = i == stop;
+        if (!over) { over = b[i] == 32u8; }
+        if (over && (k < 3i64)) { Number:v = raw number_of(b[from...i]); if (!v.good) { pass false; } n[k] = v.value; k = k + 1i64; from = i + 1i64; }
+        i = i + 1i64;
+    }
+    if (k != 3i64) { pass false; }
+    o.ending = is (n[0i64] == 0i64) : Ending.Passed : (is (n[0i64] == 2i64) : Ending.Skipped : Ending.Failed);
+    o.frames = n[1i64];
+    o.virtual_us = n[2i64];
+    at = raw text_part(@o.rule, b, stop + 1i64);
+    if (at < 0i64) { pass false; }
+    at = raw text_part(@o.said, b, at);
+    if (at < 0i64) { pass false; }
+    at = raw text_part(@o.warned, b, at);
+    if (at < 0i64) { pass false; }
+    pass (raw text_part(@o.asked, b, at)) >= 0i64;
+};

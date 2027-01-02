@@ -1,0 +1,260 @@
+mod:room;
+
+// The program that the harness is tried on: a window of a few kinds, and most of them have something wrong with them on purpose.
+use "../../npkgui/src/api/npkgui_api.npk".*;
+use "../../npkgui/src/system/os_files.npk".{add_all};
+use "../../npkrender-scene/src/contracts/geometry.npk".{BoxQ6};
+use "../src/api/npktest_ui_api.npk".{Model, Tester, blame};
+
+pub fixed int64:COUNTER = 0i64;                 // a number and two buttons. `wrong_at`: it must not come to that
+pub fixed int64:BUSY = 1i64;                    // a bar that goes round for ever, a field with a caret, and a box that moves when its button is pressed
+pub fixed int64:TIMER = 2i64;                   // something that wakes again and again, and nobody has said that it never ends
+pub fixed int64:RESTLESS = 3i64;                // uses itself whenever it is described
+pub fixed int64:TARGETS = 4i64;                 // two buttons: `a` x `a`, `b` pixels between them, and `c` x `d`
+pub fixed int64:COLOURS = 5i64;                 // a text in the colour `a` on `b`, `c` pixels large and with the weight `d`
+pub fixed int64:FOCUS = 6i64;                   // a button between two others that shows its focus in the way `a`
+pub fixed int64:FOOTER = 7i64;                  // a field that something lies over from `a` on
+pub fixed int64:NAMELESS = 8i64;                // a button without a name
+pub fixed int64:TRAP = 9i64;                    // a field that takes the focus back
+pub fixed int64:LOST = 10i64;                   // something that Tab never comes to, and nothing else leads there. With `a` 1 it can't even have the focus
+pub fixed int64:DIALOG = 11i64;                 // opens a dialog. `a` 1: Escape doesn't close it
+pub fixed int64:MANY = 12i64;                   // `a` labels, and two buttons with the same name
+pub fixed int64:GRID = 13i64;                   // twelve cells, a slider, and a list that scrolls
+pub fixed int64:CODE = 14i64;                   // the code editor
+pub fixed int64:HOSTILE = 15i64;                // names that could do something in a report
+pub fixed int64:FILES = 16i64;                  // reads a file in the background
+pub fixed int64:WRONG_STATE = 17i64;            // has the focus and can't have it
+// Ways to show the focus
+pub fixed int64:NOT_AT_ALL = 0i64;
+pub fixed int64:AS_ALWAYS = 1i64;               // the ring of the toolkit
+pub fixed int64:FLUSH = 2i64;                   // two pixels just inside of the edge
+pub fixed int64:INSET = 3i64;                   // two pixels, and eight away from it
+
+pub struct:Room = {
+    int64:kind; int64:n; int64:wrong_at;
+    int64:a; int64:b; int64:c; int64:d;
+    int64:hit; int64:value; bool:set; bool:shown; int64:starts;
+    List<uint8>:text; List<uint8>:path;
+    CodeBuffer:code; CodeView:code_view; PlainSource:source;
+    Background:work; int64:task; int64:bytes; TaskEnd:ending;
+};
+pub func:room = Room(int64:kind) never fails {
+    pass Room{ kind: kind, n: 0i64, wrong_at: -1i64, a: 0i64, b: 0i64, c: 0i64, d: 0i64, hit: 0i64, value: 20i64, set: false, shown: false, starts: 0i64, text: raw list_init::<uint8>(16i64), path: raw list_init::<uint8>(16i64),
+               code: raw code_buffer(), code_view: raw code_view(), source: PlainSource{ nothing: true }, work: raw background(1i64), task: 0i64, bytes: -1i64, ending: TaskEnd.Going };
+};
+// A button that is nothing but a box of this size. Whether it was pressed
+func:bare_button = bool(Ui->:ui, string:name, int64:w, int64:h, int64:flags, uint32:back) never fails {
+    Look:l = raw look(raw box_style());
+    l.flags = flags;
+    l.role = Role.Button;
+    l.back = back;
+    l.box.width = raw px(w); l.box.height = raw px(h); l.box.shrink = 0i64;
+    drop named(ui, name);
+    int64:key = raw coming_key(ui);
+    int64:n = raw put_fixed(ui, l, w << 6i64, h << 6i64);
+    drop name_node(ui, n, string_bytes(name));
+    pass (raw was_clicked(ui, key));
+};
+func:put_ring = NIL(Ui->:ui, int64:n, int64:w, int64:h, int64:away, uint32:color) never fails {
+    int64:x0 = away << 6i64; int64:y0 = away << 6i64; int64:x1 = (w - away) << 6i64; int64:y1 = (h - away) << 6i64;
+    drop draw_in(ui, n, raw drawn_quad(BoxQ6{ x0: x0, y0: y0, x1: x1, y1: y0 + 128i64 }, color, 0i64));
+    drop draw_in(ui, n, raw drawn_quad(BoxQ6{ x0: x0, y0: y1 - 128i64, x1: x1, y1: y1 }, color, 0i64));
+    drop draw_in(ui, n, raw drawn_quad(BoxQ6{ x0: x0, y0: y0, x1: x0 + 128i64, y1: y1 }, color, 0i64));
+    drop draw_in(ui, n, raw drawn_quad(BoxQ6{ x0: x1 - 128i64, y0: y0, x1: x1, y1: y1 }, color, 0i64));
+    pass NIL;
+};
+// All of them are large enough for AAA, so that nothing else is found in these two
+func:show_focus_case = NIL(Room->:self, Ui->:ui) never fails {
+    discard(raw bare_button(ui, "Before", 120i64, 48i64, CLICKS | FOCUSES | RING, ui.theme.raised));
+    int64:flags = CLICKS | FOCUSES | (is (self.a == AS_ALWAYS) : RING : 0i64);
+    discard(raw bare_button(ui, "Middle", 120i64, 48i64, flags, ui.theme.raised));
+    int64:n = raw last_node(ui);
+    if (ui.ring && (raw has_focus(ui, ui.nodes[n].key))) {
+        if (self.a == FLUSH) { drop put_ring(ui, n, 120i64, 48i64, 0i64, ui.theme.text); }
+        if (self.a == INSET) { drop put_ring(ui, n, 120i64, 48i64, 8i64, ui.theme.text); }
+    }
+    discard(raw bare_button(ui, "Behind", 120i64, 48i64, CLICKS | FOCUSES | RING, ui.theme.raised));
+    pass NIL;
+};
+func:show_footer = NIL(Room->:self, Ui->:ui) never fails {
+    discard(raw bare_button(ui, "Above", 200i64, 48i64, CLICKS | FOCUSES | RING, ui.theme.raised));
+    discard(raw bare_button(ui, "Field", 200i64, 48i64, CLICKS | FOCUSES | RING, ui.theme.raised));
+    Look:l = raw look(raw box_style());
+    l.back = ui.theme.panel;
+    l.role = Role.Group;
+    l.box.floats = true;
+    l.box.inset = Sides{ left: 0i64, top: self.a << 6i64, right: 0i64, bottom: 0i64 };
+    l.box.has_inset = Sides{ left: 1i64, top: 1i64, right: 1i64, bottom: 1i64 };
+    int64:key = raw put_box(ui, l);
+    drop name_node(ui, raw node_of_key(ui, key), string_bytes("Footer"));
+    pass NIL;
+};
+func:show_colours = NIL(Room->:self, Ui->:ui) never fails {
+    Look:back = raw look(raw fill_style(raw column_style(0i64)));
+    back.back = self.b =>! uint32;
+    back.box.padding = raw all_sides(20i64);
+    discard(raw open_box(ui, back));
+        TextLook:l = raw text_look(ui);
+        l.color = self.a =>! uint32; l.size = self.c; l.weight = self.d;
+        discard(raw put_text(ui, string_bytes("Ink on paper"), l));
+    drop close_box(ui);
+    pass NIL;
+};
+func:show_busy = NIL(Room->:self, Ui->:ui) never fails {
+    drop progress(ui, "Waiting", 0i64, 0i64);
+    discard(raw text_field(ui, "Name", "", @self.text));
+    if (raw main_button(ui, "Move")) { self.set = !self.set; }
+    drop named(ui, "mover");
+    int64:key = raw coming_key(ui);
+    discard(raw memo_of(ui, key));
+    int64:x = raw glide(ui, key, 0i64, is (self.set) : 6400i64 : 0i64, MotionKind.Ease, 300i64);
+    Look:l = raw look(raw box_style());
+    l.back = ui.theme.accent;
+    l.box.width = raw px(16i64); l.box.height = raw px(16i64); l.box.margin = Sides{ left: x, top: 0i64, right: 0i64, bottom: 0i64 };
+    discard(raw put_box(ui, l));
+    pass NIL;
+};
+func:show_grid = NIL(Room->:self, Ui->:ui) never fails {
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) {
+        drop numbered(ui, i);
+        drop row(ui, 7i64);
+        int64:k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) { int64:cell = (4i64 * i) + k + 1i64; if (raw bare_button(ui, `Cell &{cell}`, 41i64, 29i64, CLICKS | FOCUSES | RING, ui.theme.raised)) { self.hit = cell; self.n = self.n + 1i64; } k = k + 1i64; }
+        drop close_box(ui);
+        i = i + 1i64;
+    }
+    discard(raw slider(ui, "Size", @self.value, 0i64, 100i64, 1i64));
+    Look:l = raw look(raw column_style(4i64));
+    l.box.height = raw px(90i64); l.box.shrink = 0i64;
+    drop named(ui, "list");
+    discard(raw open_box(ui, l));
+        self.b = raw scroll_area(ui, 4i64, 0i64);
+            i = 0i64;
+            while (i < 30i64) decreases (30i64 - i) { drop label(ui, `Line &{i + 1i64}`); i = i + 1i64; }
+        drop close_box(ui);
+    drop close_box(ui);
+    pass NIL;
+};
+func:show_many = NIL(Room->:self, Ui->:ui) never fails {
+    int64:i = 0i64;
+    while (i < self.a) decreases (self.a - i) { drop numbered(ui, i); drop label(ui, `Entry &{i}`); i = i + 1i64; }
+    drop row(ui, 8i64);
+        if (raw button(ui, "Same")) { self.hit = 1i64; }
+        drop numbered(ui, 77i64);
+        if (raw button(ui, "Same")) { self.hit = 2i64; }
+    drop close_box(ui);
+    pass NIL;
+};
+func:show_dialog = NIL(Room->:self, Ui->:ui) never fails {
+    if (raw main_button(ui, "Ask")) { self.shown = true; }
+    discard(raw button(ui, "Other"));
+    bool:shown = self.shown;
+    if (raw open_dialog(ui, "Really?", 260i64, @shown)) {
+        drop label(ui, "Somebody has to say so.");
+        if (raw main_button(ui, "Yes")) { self.n = self.n + 1i64; self.shown = false; }
+        drop close_dialog(ui);
+    }
+    if (!shown && (self.a == 0i64)) { self.shown = false; }
+    pass NIL;
+};
+func:show_files = NIL(Room->:self, Ui->:ui) never fails {
+    if (raw main_button(ui, "Open")) { self.task = raw read_soon(@self.work, self.path[0i64...self.path.count], 16777216i64); self.ending = TaskEnd.Going; self.bytes = -1i64; }
+    if (self.task > 0i64) {
+        TaskFacts:f = raw how_far(@self.work, self.task);
+        if (f.ending != TaskEnd.Going) {
+            List<uint8>:b = raw list_init::<uint8>(64i64);
+            self.bytes = raw take_bytes(@self.work, self.task, @b, 16777216i64);
+            self.ending = f.ending;
+            drop forget_task(@self.work, self.task);
+            self.task = 0i64;
+            ui.again = true;
+        }
+    }
+    string:said = is (self.task > 0i64) : "Reading" : (is (self.bytes >= 0i64) : `&{self.bytes} bytes` : "Nothing yet");
+    if (self.ending == TaskEnd.Missing) { said = "It isn't there"; }
+    drop label(ui, said);
+    pass NIL;
+};
+impl:Room:Program = {
+    func:view = NIL(Room->:self, Ui->:ui) never fails {
+        drop title_bar(ui, "Room", raw frame_of(ui));
+        if (self.kind == CODE) {
+            drop fill_column(ui, 0i64);
+                EditorUsed:u = raw code_editor(ui, "Source", @self.code_view, @self.code, @self.source, string_bytes("//"));
+                if (!self.set) { self.set = true; drop give_focus(ui, u.key); }
+            drop close_box(ui);
+            pass NIL;
+        }
+        if (self.kind == COLOURS) { drop show_colours(self, ui); pass NIL; }
+        Look:l = raw look(raw fill_style(raw column_style(12i64)));
+        l.box.padding = raw all_sides(16i64);
+        l.box.across = Place.Start;
+        discard(raw open_box(ui, l));
+        pick (self.kind) {
+            (COUNTER) {
+                drop heading(ui, `&{self.n}`, 1i64);
+                drop row(ui, 8i64);
+                    if (raw main_button(ui, "One more")) { self.n = self.n + 1i64; }
+                    if (raw button_if(ui, "From the beginning", self.n != 0i64)) { self.n = 0i64; }
+                drop close_box(ui);
+            },
+            (BUSY) { drop show_busy(self, ui); },
+            (TIMER) { drop named(ui, "Ticker"); int64:key = raw coming_key(ui); drop label(ui, "Ticker"); drop wake_for(ui, key, ui.now + 50000000i64, false); },
+            (RESTLESS) { drop label(ui, "Never still"); ui.again = true; },
+            (TARGETS) {
+                drop row(ui, self.b);
+                    discard(raw bare_button(ui, "Small", self.a, self.a, CLICKS | FOCUSES | RING, ui.theme.accent));
+                    discard(raw bare_button(ui, "Next", self.c, self.d, CLICKS | FOCUSES | RING, ui.theme.accent));
+                drop close_box(ui);
+            },
+            (FOCUS) { drop show_focus_case(self, ui); },
+            (FOOTER) { drop show_footer(self, ui); },
+            (NAMELESS) { discard(raw bare_button(ui, "", 80i64, 32i64, CLICKS | FOCUSES | RING, ui.theme.accent)); },
+            (TRAP) {
+                discard(raw main_button(ui, "Before"));
+                drop named(ui, "Trap");
+                int64:key = raw coming_key(ui);
+                discard(raw bare_button(ui, "Trap", 80i64, 32i64, CLICKS | FOCUSES | RING, ui.theme.accent));
+                if (raw has_focus(ui, key)) { self.set = true; } else if (self.set && (ui.focus != 0i64)) { drop give_focus(ui, key); }
+                discard(raw main_button(ui, "Behind"));
+            },
+            (LOST) {
+                discard(raw main_button(ui, "Found"));
+                Look:g = raw look(raw row_style(4i64));
+                g.role = Role.ToolBar;
+                discard(raw open_box(ui, g));
+                    discard(raw bare_button(ui, "Lost", 80i64, 32i64, is (self.a == 1i64) : CLICKS : CLICKS | FOCUSES | NO_STOP | RING, ui.theme.accent));
+                drop close_box(ui);
+            },
+            (DIALOG) { drop show_dialog(self, ui); },
+            (MANY) { drop show_many(self, ui); },
+            (GRID) { drop show_grid(self, ui); },
+            (HOSTILE) {
+                discard(raw main_button(ui, "<script>alert(1)</script>"));
+                discard(raw main_button(ui, "](javascript:alert(1)) **bold** `code`"));
+                discard(raw main_button(ui, "\x1b[31mred\x07 \u{202e}txet"));
+            },
+            (FILES) { drop show_files(self, ui); },
+            (WRONG_STATE) { drop named(ui, "Plain"); int64:key = raw coming_key(ui); discard(raw bare_button(ui, "Plain", 80i64, 32i64, CLICKS, ui.theme.accent)); ui.focus = key; },
+            (*) { }
+        }
+        drop close_box(ui);
+        pass NIL;
+    };
+    func:workers = WorkerEnds(Room->:self) never fails { pass is (self.kind == FILES) : raw worker_ends(@self.work) : NO_WORKERS; };
+    func:files = NIL(Room->:self, List<WaitFile>->:out) never fails { if (self.kind == FILES) { drop background_files(@self.work, out); } pass NIL; };
+    func:tend = bool(Room->:self, int64:until) never fails { if (self.kind != FILES) { pass false; } pass (raw tend_background(@self.work, until)); };
+    func:ends = NIL(Room->:self) never fails { drop end_background(@self.work); drop close_background(@self.work); pass NIL; };
+};
+// `c` says what is wrong with the counter. 0: it has come to `wrong_at`. 1: the same, but only in two of three tries. 2: the same, and something else when it has been 1
+impl:Room:Model = {
+    func:start_over = NIL(Room->:self) never fails { self.n = 0i64; self.set = false; self.shown = false; self.value = 20i64; self.hit = 0i64; self.starts = self.starts + 1i64; pass NIL; };
+    func:check = NIL(Room->:self, Tester->:t) never fails {
+        if (self.wrong_at < 0i64) { pass NIL; }
+        if ((self.c == 1i64) && (self.starts % 3i64 == 2i64)) { pass NIL; }
+        if (self.n == self.wrong_at) { drop blame(t, "too-many", `there are &{self.n}`); }
+        else if ((self.c == 2i64) && (self.starts > 3i64) && (self.n == 2i64) && (t.trace.steps.count < 20i64)) { drop blame(t, "two", "there are two"); }
+        pass NIL;
+    };
+};

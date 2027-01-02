@@ -1,0 +1,55 @@
+mod:t_trouble;
+
+// A suite in which most tests fail, each in its own way. tests/tui25_runner.py looks at what the runner makes of them.
+use "../../npkgui/src/api/npkgui_api.npk".*;
+use "../../npkgui/src/system/os_files.npk".{own_value};
+use "../src/api/npktest_ui_api.npk".*;
+use "../src/store/words.npk".{number_of, Number};
+use "./room.npk".*;
+
+pub struct:Trouble = { int64:none; };
+func:from_outside = int64(string:name) never fails { string:v = raw own_value(name); Number:n = raw number_of(string_bytes(v)); pass is (n.good) : n.value : 0i64; };
+async func:golden = NIL(Tester->:t, int64:n) {
+    Room:r = raw room(COUNTER);
+    r.n = n;
+    drop begin(t, @r);
+    relay (await settle(t, @r));
+    relay expect_picture(t, "first");
+    if ((raw from_outside("TROUBLE_LESS")) == 0i64) { relay click(t, @r, raw by_role(Role.Button, "One more")); relay (await settle(t, @r)); relay expect_picture(t, "second"); }
+    drop r.ends();
+    pass NIL;
+};
+async func:fuzzed = NIL(Tester->:t, int64:wrong_at) {
+    Room:r = raw room(COUNTER);
+    r.wrong_at = wrong_at;
+    Result<NIL>:e = await fuzz(t, @r, 200i64);
+    drop r.ends();
+    if (e.is_error) { relay e; }
+    pass NIL;
+};
+async func:hostile = NIL(Tester->:t) {
+    Room:r = raw room(HOSTILE);
+    drop begin(t, @r);
+    relay (await pump(t, @r));
+    relay click(t, @r, raw the_only(Role.Button));
+    pass NIL;
+};
+func:past_its_end = int64(int64:n) never fails { int64[4]:a = [1i64, 2i64, 3i64, 4i64]; pass a[n]; };
+impl:Trouble:Suite = {
+    func:name = string(Trouble->:self) never fails { pass "trouble"; };
+    func:tests = string(Trouble->:self) never fails { pass "good\nwrong\ntrap\nendless\nleft out\nends early\nloud\ngolden\nrandom\nhostile <b>&\"'\ncase 1\ncase 2\ncase 3\ncase 4\ncase 5\ncase 6\ncase 7\ncase 8\ncase 9"; };
+    async func:run = NIL(Trouble->:self, Tester->:t, string:test) {
+        t.config.width = 360i64;
+        t.config.height = 200i64;
+        if (raw is_test(test, "wrong")) { relay expect(t, false, "one is two"); }
+        else if (raw is_test(test, "trap")) { relay expect(t, (raw past_its_end(4i64 + (raw from_outside("TROUBLE_NOTHING")))) == 0i64, "nobody comes here"); }
+        else if (raw is_test(test, "endless")) { while (true) unbounded { discard(sys(39i64) ?| 0i64); } }
+        else if (raw is_test(test, "left out")) { drop blame(t, "skipped", "SKIPPED: a thing that no machine has"); fail ETuiSkipped; }
+        else if (raw is_test(test, "ends early")) { discard(sys(231i64, 0i64) ?| 0i64); }
+        else if (raw is_test(test, "loud")) { string:s = "something\x1b[31m for stderr\n"; discard(sys(1i64, 2i64, string_bytes(s).ptr =>! uint8->, string_bytes(s).len) ?| 0i64); relay expect(t, false, "it was loud"); }
+        else if (raw is_test(test, "golden")) { relay (await golden(t, raw from_outside("TROUBLE_N"))); }
+        else if (raw is_test(test, "random")) { relay (await fuzzed(t, 2i64)); }
+        else if (raw is_test(test, "hostile <b>&\"'")) { relay (await hostile(t)); }
+        pass NIL;
+    };
+};

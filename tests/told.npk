@@ -1,0 +1,18 @@
+mod:told;
+
+// What several suites need: a failure that is expected is taken note of, and then it was none.
+use "../src/api/npktest_ui_api.npk".*;
+use "../src/store/words.npk".{copied};
+use "../src/locators/find.npk".{has_part};
+
+// Something has failed, as it should have, and among what was said is `part`
+pub func:was_blamed = NIL(Tester->:t, bool:failed, string:part) {
+    List<uint8>:said = raw copied(t.said[0i64...t.said.count]);
+    bool:so = raw has_part(said[0i64...said.count], string_bytes(part));
+    bool:blamed = t.rule.count > 0i64;
+    drop forget_trouble(t);
+    if (failed && blamed && so) { pass NIL; }
+    string:was = raw text_of(said[0i64...said.count]);
+    relay expect(t, false, `"&{part}" should have been said, and it was "&{was}"&{is (failed) : "" : ", and nothing has failed"}`);
+    pass NIL;
+};

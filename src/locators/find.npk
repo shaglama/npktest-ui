@@ -1,0 +1,174 @@
+mod:find;
+
+// Finding something in a window by what a screen reader would call it. When more than one thing fits, nothing is chosen: the test hears of all of them.
+use "../../../npkgui/src/system/os_files.npk".{add_all, same_text};
+use "../../../npkgui/src/ui/access_tree.npk".{AccessNode, role_name};
+use "../../../npkgui/src/ui/events.npk".{Role, WishKind};
+use "../../../npkgui/src/ui/ui.npk".{Ui, UiNode, HIDES, OFF, node_of_key};
+use "../contracts/test_errors.npk".*;
+use "../contracts/test_types.npk".*;
+use "../harness/tester.npk".*;
+
+#[derive(Copy)]
+pub enum:NameFits = { Any; Same; Has; Value; };             // Same: the whole name. Has: a part of the name or of the value. Value: the whole value
+pub struct:Locator = { bool:any_role; Role:role; NameFits:fits; string:name; int64:inside; int64:key; int64:nth; };      // `inside`: the key of what it is in, or 0. `nth`: which one of those that fit, from 1, or 0 when there has to be only one
+pub func:anything = Locator() never fails { pass Locator{ any_role: true, role: Role.None, fits: NameFits.Any, name: "", inside: 0i64, key: 0i64, nth: 0i64 }; };
+pub func:by_role = Locator(Role:r, string:name) never fails { Locator:l = raw anything(); l.any_role = false; l.role = r; l.fits = NameFits.Same; l.name = string_concat(name, ""); pass move(l); };
+pub func:the_only = Locator(Role:r) never fails { Locator:l = raw anything(); l.any_role = false; l.role = r; pass move(l); };
+pub func:by_name = Locator(string:name) never fails { Locator:l = raw anything(); l.fits = NameFits.Same; l.name = string_concat(name, ""); pass move(l); };
+pub func:by_text = Locator(string:part) never fails { Locator:l = raw anything(); l.fits = NameFits.Has; l.name = string_concat(part, ""); pass move(l); };
+pub func:by_value = Locator(Role:r, string:value) never fails { Locator:l = raw anything(); l.any_role = false; l.role = r; l.fits = NameFits.Value; l.name = string_concat(value, ""); pass move(l); };
+// The key that the program has given it, for what has no name of its own
+pub func:by_key = Locator(int64:key) never fails { Locator:l = raw anything(); l.key = key; pass move(l); };
+pub func:the_nth = Locator(move Locator:l, int64:n) never fails { l.nth = n; pass move(l); };
+pub func:inside = Locator(move Locator:l, int64:key) never fails { l.inside = key; pass move(l); };
+
+pub func:has_part = bool(fixed uint8[]:b, fixed uint8[]:part) never fails {
+    int64:i = 0i64;
+    while (i + part.len <= b.len) decreases (b.len - i) { if (raw same_text(b[i...i + part.len], part)) { pass true; } i = i + 1i64; }
+    pass false;
+};
+func:fits_name = bool(Ui->:ui, UiNode->:n, NameFits:f, fixed uint8[]:name) never fails {
+    pick (f) {
+        (NameFits.Any) { pass true; },
+        (NameFits.Same) { pass (n.name_to - n.name_from == name.len) && (raw same_text(ui.words[n.name_from...n.name_to], name)); },
+        (NameFits.Value) { pass (n.value_to - n.value_from == name.len) && (raw same_text(ui.words[n.value_from...n.value_to], name)); },
+        (NameFits.Has) { pass (raw has_part(ui.words[n.name_from...n.name_to], name)) || (raw has_part(ui.words[n.value_from...n.value_to], name)); }
+    }
+};
+func:is_within = bool(Ui->:ui, int64:node, int64:key) never fails {
+    int64:k = ui.nodes[node].parent;
+    while (k >= 0i64) decreases (k + 1i64) { if (ui.nodes[k].key == key) { pass true; } k = ui.nodes[k].parent; }
+    pass false;
+};
+// The boxes of all that fit, from the top to the bottom
+pub func:find_all = List<int64>(Tester->:t, Locator->:l) never fails {
+    drop look_around(t);
+    List<int64>:out = raw list_init::<int64>(4i64);
+    fixed uint8[]:name = string_bytes(l.name);
+    int64:i = 0i64;
+    while (i < t.tree.count) decreases (t.tree.count - i) {
+        int64:k = t.tree[i].node;
+        i = i + 1i64;
+        if (!l.any_role && (t.ui.nodes[k].role != l.role)) { continue; }
+        if ((l.key != 0i64) && (t.ui.nodes[k].key != l.key)) { continue; }
+        // Not a copy: in a window with thousands of things that would take most of the time
+        if (!(raw fits_name(@t.ui, @t.ui.nodes[k], l.fits, name))) { continue; }
+        if (l.inside != 0i64) { if (!(raw is_within(@t.ui, k, l.inside))) { continue; } }
+        drop list_push(@out, k);
+    }
+    pass move(out);
+};
+pub func:said_of = string(Locator->:l) never fails {
+    string:role = is (l.any_role) : "anything" : raw role_name(l.role);
+    string:name = raw text_of(string_bytes(l.name));
+    string:which = is (l.nth > 0i64) : `, number &{l.nth}` : "";
+    pick (l.fits) {
+        (NameFits.Any) { if (l.key != 0i64) { pass `&{role} with the key &{l.key}&{which}`; } pass `&{role}&{which}`; },
+        (NameFits.Same) { pass `&{role} "&{name}"&{which}`; },
+        (NameFits.Value) { pass `&{role} that says "&{name}"&{which}`; },
+        (NameFits.Has) { pass `&{role} with "&{name}" in it&{which}`; }
+    }
+};
+func:say_candidates = NIL(Tester->:t, List<int64>->:all) never fails {
+    int64:i = 0i64;
+    while ((i < (<-all).count) && (i < 20i64)) decreases ((<-all).count - i) { drop say(t, `    &{i + 1i64}. &{raw called(t, (<-all)[i])}, &{raw where_of(t, (<-all)[i])}`); i = i + 1i64; }
+    if ((<-all).count > 20i64) { drop say(t, `    and &{(<-all).count - 20i64} more`); }
+    pass NIL;
+};
+// What there is of this role, for who has looked for something else
+func:say_others = NIL(Tester->:t, Locator->:l) never fails {
+    Locator:same = is (l.any_role) : raw anything() : raw the_only(l.role);
+    List<int64>:all = raw find_all(t, @same);
+    drop say(t, is (all.count == 0i64) : "nothing of this kind is there" : "what is there instead:");
+    drop say_candidates(t, @all);
+    pass NIL;
+};
+// The box of the one that fits. Its key stays the same from one view to the next, and this number doesn't
+pub func:find_node = int64(Tester->:t, Locator->:l) {
+    List<int64>:all = raw find_all(t, l);
+    if (l.nth > 0i64) {
+        if (all.count >= l.nth) { pass all[l.nth - 1i64]; }
+        drop blame(t, "not-found", `&{raw said_of(l)}: there are only &{all.count}`);
+        fail ETuiNotFound;
+    }
+    if (all.count == 1i64) { pass all[0i64]; }
+    if (all.count == 0i64) { drop blame(t, "not-found", `&{raw said_of(l)} isn't there`); drop say_others(t, l); fail ETuiNotFound; }
+    drop blame(t, "ambiguous", `&{raw said_of(l)}: &{all.count} of them are there`);
+    drop say_candidates(t, @all);
+    fail ETuiAmbiguous;
+};
+pub func:find_key = int64(Tester->:t, move Locator:l) { int64:n = relay find_node(t, @l); pass t.ui.nodes[n].key; };
+pub func:how_many = int64(Tester->:t, move Locator:l) never fails { List<int64>:all = raw find_all(t, @l); pass all.count; };
+// Some of it can be seen
+pub func:can_be_seen = bool(Ui->:ui, int64:node) never fails {
+    UiNode:n = ui.nodes[node];
+    pass (n.width > 0i64) && (n.height > 0i64) && (n.x < n.seen.x1) && (n.x + n.width > n.seen.x0) && (n.y < n.seen.y1) && (n.y + n.height > n.seen.y0) && ((n.flags & HIDES) == 0i64);
+};
+
+// --- What a test expects
+pub func:expect = NIL(Tester->:t, bool:so, string:what) { if (!so) { drop blame(t, "expected", what); fail ETuiExpected; } pass NIL; };
+pub func:expect_there = NIL(Tester->:t, move Locator:l) { discard(relay find_node(t, @l)); pass NIL; };
+pub func:expect_seen = NIL(Tester->:t, move Locator:l) {
+    int64:n = relay find_node(t, @l);
+    if (!(raw can_be_seen(@t.ui, n))) { drop blame(t, "not-seen", `&{raw called(t, n)} is there, &{raw where_of(t, n)}, and can't be seen`); fail ETuiExpected; }
+    pass NIL;
+};
+pub func:expect_gone = NIL(Tester->:t, move Locator:l) {
+    List<int64>:all = raw find_all(t, @l);
+    if (all.count > 0i64) { drop blame(t, "not-gone", `&{raw said_of(@l)} is still there`); drop say_candidates(t, @all); fail ETuiExpected; }
+    pass NIL;
+};
+pub func:expect_count = NIL(Tester->:t, move Locator:l, int64:count) {
+    List<int64>:all = raw find_all(t, @l);
+    if (all.count != count) { drop blame(t, "count", `&{raw said_of(@l)}: &{all.count} are there and not &{count}`); drop say_candidates(t, @all); fail ETuiExpected; }
+    pass NIL;
+};
+pub func:value_of = List<uint8>(Tester->:t, int64:node) never fails { UiNode:n = t.ui.nodes[node]; List<uint8>:o = raw list_init::<uint8>(n.value_to - n.value_from + 1i64); drop add_all(@o, t.ui.words[n.value_from...n.value_to]); pass move(o); };
+pub func:expect_value = NIL(Tester->:t, move Locator:l, string:value) {
+    int64:n = relay find_node(t, @l);
+    List<uint8>:v = raw value_of(t, n);
+    if (!(raw same_text(v[0i64...v.count], string_bytes(value)))) { drop blame(t, "value", `&{raw called(t, n)} says "&{raw text_of(v[0i64...v.count])}" and not "&{value}"`); fail ETuiExpected; }
+    pass NIL;
+};
+pub func:expect_number = NIL(Tester->:t, move Locator:l, int64:number) {
+    int64:n = relay find_node(t, @l);
+    if (t.ui.nodes[n].number != number) { drop blame(t, "number", `&{raw called(t, n)} is at &{t.ui.nodes[n].number} and not at &{number}`); fail ETuiExpected; }
+    pass NIL;
+};
+// `state`: the STATE_ bits of npkgui
+pub func:expect_state = NIL(Tester->:t, move Locator:l, int64:state, bool:so) {
+    int64:n = relay find_node(t, @l);
+    if (((t.ui.nodes[n].state & state) == state) != so) { drop blame(t, "state", `&{raw called(t, n)} has the state &{t.ui.nodes[n].state}, where &{state} should be &{is (so) : "on" : "off"}`); fail ETuiExpected; }
+    pass NIL;
+};
+pub func:expect_usable = NIL(Tester->:t, move Locator:l, bool:so) {
+    int64:n = relay find_node(t, @l);
+    if (((t.ui.nodes[n].flags & OFF) == 0i64) != so) { drop blame(t, "usable", `&{raw called(t, n)} &{is (so) : "can't be used" : "can be used"}`); fail ETuiExpected; }
+    pass NIL;
+};
+pub func:expect_focused = NIL(Tester->:t, move Locator:l) {
+    int64:n = relay find_node(t, @l);
+    if (t.ui.nodes[n].key != t.ui.focus) { drop blame(t, "focus", `&{raw called_key(t, t.ui.focus)} has the focus and not &{raw called(t, n)}`); fail ETuiExpected; }
+    pass NIL;
+};
+// What the program has called its window since it began: the first name is in its AppDesc
+pub func:expect_title = NIL(Tester->:t, string:title) {
+    if (!(raw same_text(t.title[0i64...t.title.count], string_bytes(title)))) { drop blame(t, "title", `the window is called "&{raw text_of(t.title[0i64...t.title.count])}" and not "&{title}"`); fail ETuiExpected; }
+    pass NIL;
+};
+pub func:expect_clipboard = NIL(Tester->:t, string:text) {
+    if (!(raw same_text(t.clipboard[0i64...t.clipboard.count], string_bytes(text)))) { drop blame(t, "clipboard", `the clipboard has "&{raw text_of(t.clipboard[0i64...t.clipboard.count])}" and not "&{text}"`); fail ETuiExpected; }
+    pass NIL;
+};
+// The program has asked the desktop for this, and since the last time that somebody has looked. Its number, for an answer
+pub func:expect_asked = int64(Tester->:t, WishKind:kind, string:bytes) {
+    int64:i = 0i64;
+    while (i < t.heard.count) decreases (t.heard.count - i) {
+        Heard:h = t.heard[i];
+        if ((h.kind == kind) && ((string_bytes(bytes).len == 0i64) || (raw has_part(t.heard_bytes[h.from...h.to], string_bytes(bytes))))) { drop list_clear(@t.heard); pass h.n; }
+        i = i + 1i64;
+    }
+    drop blame(t, "not-asked", `the program hasn't asked the desktop for it, with "&{bytes}"`);
+    fail ETuiExpected;
+};

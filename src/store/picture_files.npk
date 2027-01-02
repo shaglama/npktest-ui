@@ -1,0 +1,47 @@
+mod:picture_files;
+
+// Pictures as files. Four bytes for each pixel: blue, green, red and alpha, multiplied by it, line after line without a gap. The same pixels always give the same file.
+use "../../../npkimg/src/api/npkimg_api.npk".{ImgSession, ImageId, ImageLimits, ImageSurface, DecodeResult, DecodeOptions, EncodeResult, ImgStatus, PixelFormat, session_new, image_surface, image_pixels, import_raw, decode_auto, encode_png, encode_png_bound, encode_qoi, encode_qoi_bound};
+
+pub struct:PictureBytes = { bool:good; buffer:bytes; int64:length; };
+pub struct:PlainPicture = { bool:good; int64:width; int64:height; buffer:pixels; };
+pub fixed int64:LARGEST = 8192i64;              // of a side
+fixed ImageLimits:LIMITS = ImageLimits{ max_width: 32768i64, max_height: 8192i64, max_pixels: 268435456i64, max_alloc_bytes: 2147483648i64, max_anim_frames: 1i64, max_ticks: 8000000000i64 };
+func:packed = PictureBytes(fixed uint8[]:pixels, int64:w, int64:h, bool:png) never fails {
+    PictureBytes:none = PictureBytes{ good: false, bytes: buffer_new(0i64), length: 0i64 };
+    if ((w < 1i64) || (h < 1i64) || (w > 32768i64) || (h > LARGEST)) { pass none; }
+    if (pixels.len < 4i64 * w * h) { pass none; }
+    ImgSession:s = raw session_new();
+    DecodeResult:r = raw import_raw(@s, PixelFormat.Bgra8Premul, w =>! int32, h =>! int32, (4i64 * w) =>! int32, pixels, LIMITS, PixelFormat.Bgra8Premul);
+    if (r.status != ImgStatus.Ok) { pass none; }
+    buffer:out = buffer_new(is (png) : raw encode_png_bound(w =>! int32, h =>! int32, PixelFormat.Bgra8Premul) : raw encode_qoi_bound(w =>! int32, h =>! int32, PixelFormat.Bgra8Premul));
+    EncodeResult:e = is (png) : raw encode_png(@s, r.image, 6i32, out[0i64...out.len]) : raw encode_qoi(@s, r.image, out[0i64...out.len]);
+    pass PictureBytes{ good: e.status == ImgStatus.Ok, bytes: move(out), length: e.bytes_written };
+};
+pub func:png_of = PictureBytes(fixed uint8[]:pixels, int64:w, int64:h) never fails { pass (raw packed(pixels, w, h, true)); };
+pub func:qoi_of = PictureBytes(fixed uint8[]:pixels, int64:w, int64:h) never fails { pass (raw packed(pixels, w, h, false)); };
+// A file with a picture, whatever kind it is
+pub func:picture_from = PlainPicture(fixed uint8[]:file) never fails {
+    PlainPicture:p = PlainPicture{ good: false, width: 0i64, height: 0i64, pixels: buffer_new(0i64) };
+    ImgSession:s = raw session_new();
+    DecodeResult:r = raw decode_auto(@s, file, LIMITS, DecodeOptions{ out_format: PixelFormat.Bgra8Premul, apply_orientation: false, reduce_log2: 0i32, icon_target_px: 0i32 });
+    if (r.status != ImgStatus.Ok) { pass p; }
+    ImageSurface:i = raw image_surface(@s, r.image);
+    int64:w = i.width => int64;
+    int64:h = i.height => int64;
+    int64:stride = i.stride_bytes => int64;
+    buffer:o = buffer_new(4i64 * w * h);
+    fixed uint8[]:from = raw image_pixels(@s, r.image);
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) {
+        fixed uint8[]:a = from[y * stride...(y * stride) + (4i64 * w)];
+        uint8[]:b = o[4i64 * w * y...4i64 * w * (y + 1i64)];
+        for (int64:x in 0i64...4i64 * w) { b[x] = a[x]; }
+        y = y + 1i64;
+    }
+    p.good = true;
+    p.width = w;
+    p.height = h;
+    p.pixels = move(o);
+    pass move(p);
+};

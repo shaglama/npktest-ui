@@ -1,0 +1,98 @@
+mod:test_types;
+
+// What a test can choose, and the limits. A frame depends on these values and on the program, and on nothing of the machine.
+use "../../../npkgui/src/ui/theme.npk".{ThemeKind};
+
+#[derive(Copy)]
+pub enum:Backend = {
+    Processor;                                  // npkrender-fb
+    Lavapipe;                                   // npkrender-gpu on Mesa's Vulkan driver that is a program itself
+    Both;                                       // each frame by both, and compared
+};
+#[derive(Copy)]
+pub enum:WcagLevel = { AA; AAA; };
+#[derive(Copy)]
+pub struct:StageConfig = {
+    int64:width; int64:height;                  // of the window, in logical pixels
+    int64:scale_120;                            // pixels of the screen for 120 logical ones
+    ThemeKind:theme;
+    bool:still;                                 // somebody has asked for less motion
+    int64:refresh_hz;
+    Backend:backend;
+    int64:patience;                             // how many times longer than in a program the driver of a GPU may take: a test says what is drawn, and not how soon
+    WcagLevel:level;
+    bool:rules;                                 // those of accessibility that are looked at in each frame
+    bool:draws;                                 // frames are drawn. Without that everything but pictures is the same, and faster
+    bool:keeps_frames;                          // all of them go into the .npkreplay, and not only the last
+    int64:most_virtual_us;                      // as far as the clock goes
+    int64:most_shrink_replays;
+    int64:most_bundle_bytes;
+    uint64:seed;                                // of everything random
+};
+pub func:stage_config = StageConfig(int64:width, int64:height) never fails {
+    pass StageConfig{ width: width, height: height, scale_120: 120i64, theme: ThemeKind.Dark, still: false, refresh_hz: 60i64, backend: Backend.Processor, patience: 20i64, level: WcagLevel.AA, rules: true, draws: true, keeps_frames: false,
+                      most_virtual_us: 86400000000i64, most_shrink_replays: 2000i64, most_bundle_bytes: 67108864i64, seed: 1u64 };
+};
+pub fixed int64:CLOCK_BEGINS = 1000000000i64;   // what the toolkit takes the time to be at the beginning of a test, in ns: 0 means "never" in some places
+
+// --- How two frames are compared
+#[derive(Copy)]
+pub enum:Profile = {
+    Exact;                                      // every byte
+    Tolerant;                                   // as an eye sees it, for a golden picture that a test marks with a reason
+    CrossBackend;                               // the GPU next to the processor
+};
+#[derive(Copy)]
+pub struct:Tolerance = {
+    int64:most_delta;                           // of a pixel: 0 to 35,215, which is black next to white
+    int64:most_in_window;                       // pixels beyond that in any square of 8 x 8
+    int64:least_ssim_1000;                      // of the brightness of a tile of 64 x 64
+    int64:most_mean_64;                         // how far the mean brightness of a tile may be off, in 64ths
+};
+
+// --- Steps: what happens to a window, as the trace has it. The numbers are in files, and never change their meaning
+pub fixed int64:STEP_MOVE = 1i64;               // `x`, `y`; `c` modifiers, in this and the next two
+pub fixed int64:STEP_DOWN = 2i64;               // `x`, `y`, `a` the button
+pub fixed int64:STEP_UP = 3i64;
+pub fixed int64:STEP_WHEEL = 4i64;              // `a`, `b` how far, `c` modifiers, and 256 from a touchpad
+pub fixed int64:STEP_WHEEL_END = 5i64;
+pub fixed int64:STEP_KEY_DOWN = 6i64;           // `a` the key, `b` what it is on a Latin layout, `c` modifiers, and 256 when it repeats; the text is what it writes
+pub fixed int64:STEP_KEY_UP = 7i64;
+pub fixed int64:STEP_TEXT = 8i64;               // what an input method has made
+pub fixed int64:STEP_PREEDIT = 9i64;            // `a`, `b` the caret in it, or both -1; without a text it is given up
+pub fixed int64:STEP_FINGER_DOWN = 10i64;       // `x`, `y`, `a` which finger
+pub fixed int64:STEP_FINGER_MOVE = 11i64;
+pub fixed int64:STEP_FINGER_UP = 12i64;
+pub fixed int64:STEP_LEAVE = 13i64;
+pub fixed int64:STEP_RESIZE = 14i64;            // `a`, `b` in logical pixels
+pub fixed int64:STEP_SCALE = 15i64;             // `a` in 120ths
+pub fixed int64:STEP_FOCUS = 16i64;             // `a` 1 when the window gets the keyboard, and 0 when another one does
+pub fixed int64:STEP_PASTE = 17i64;             // the text is what the clipboard has
+pub fixed int64:STEP_DRAG_OVER = 18i64;         // from another program: `x`, `y`, `a` 1 for files
+pub fixed int64:STEP_DROP = 19i64;
+pub fixed int64:STEP_DRAG_LEFT = 20i64;
+pub fixed int64:STEP_DEED = 21i64;              // what a screen reader does: `a` the key of the thing, `b` the deed, `x`, `y` its numbers
+pub fixed int64:STEP_THEME = 22i64;             // `a` 0 dark, 1 light, 2 contrast
+pub fixed int64:STEP_ANSWER = 23i64;            // somebody answers a dialog of the desktop: `a` its number, `b` how, the text what they chose
+pub fixed int64:STEP_CLOSE = 24i64;             // somebody wants the window gone
+pub fixed int64:STEP_TIME = 25i64;              // `a` microseconds pass. `b` 1: what comes next comes before the frame of the moment that is reached then
+pub fixed int64:STEP_FRAME = 26i64;             // up to the next frame, and it is drawn
+pub fixed int64:STEP_FAULT = 27i64;             // `a` 1: the driver of the GPU is killed, 2: it is stopped
+pub fixed int64:STEP_AUDIT = 28i64;             // the window is looked over: `a` 0 only its text, 1 with the keyboard and the focus, too
+pub fixed int64:STEP_CLIPBOARD = 29i64;         // somebody copies the text in another program
+pub fixed int64:STEP_WORK = 30i64;              // the program's threads do the first thing that waits for them, and it hears of it
+pub fixed int64:LAST_STEP = 30i64;
+#[derive(Copy)]
+pub struct:UiStep = {
+    int64:kind;
+    int64:atom;                                 // those of one number only make sense together: a button that goes down and comes up, a word that an input method makes
+    int64:at_us;                                // when it happened
+    int64:x; int64:y;                           // logical pixels, with 6 fractional bits
+    int64:a; int64:b; int64:c;
+    int64:from; int64:to;                       // its text, of the trace's bytes
+};
+#[derive(Copy)]
+pub struct:FrameMark = { int64:at_us; int64:step; uint64:hash; };           // when, after how many steps, and XXH64 of its pixels
+pub struct:Trace = { List<UiStep>:steps; List<uint8>:bytes; List<FrameMark>:frames; };
+pub func:new_trace = Trace() never fails { pass Trace{ steps: raw list_init::<UiStep>(64i64), bytes: raw list_init::<uint8>(64i64), frames: raw list_init::<FrameMark>(64i64) }; };
+pub func:plain_step = UiStep(int64:kind) pure never fails { pass UiStep{ kind: kind, atom: 0i64, at_us: 0i64, x: 0i64, y: 0i64, a: 0i64, b: 0i64, c: 0i64, from: 0i64, to: 0i64 }; };

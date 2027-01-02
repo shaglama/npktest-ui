@@ -1,0 +1,31 @@
+mod:faults;
+
+// What can go wrong around a program: the helper that talks to the GPU's driver is a process of its own, and a driver that crashes or hangs is a process that is killed or stopped. Nothing else is done to it: an
+// allocation that fails ends a Nitpick program, and there is no call here that a signal could interrupt.
+use "../../../npkgui/src/app/program.npk".{Program};
+use "../../../npkgui/src/system/os_files.npk".{answer_of};
+use "../../../npkrender-scene/src/adapters/gpu_backend.npk".{gpu_process};
+use "../contracts/test_types.npk".*;
+use "../harness/steps.npk".{new_deed, trace_step};
+use "../harness/tester.npk".*;
+
+fixed int64:SYS_KILL = 62i64;
+fixed int64:SIGKILL = 9i64;
+fixed int64:SIGSTOP = 19i64;
+pub fixed int64:DRIVER_KILLED = 1i64;
+pub fixed int64:DRIVER_STOPPED = 2i64;
+// The helper that draws for this test, or 0 when there is none
+pub func:driver_process = int64(Tester->:t) never fails { pass (raw gpu_process(@t.renderers[0i64].gpu)); };
+// Whether somebody was there to be hurt
+pub func:hurt_process = bool(int64:process, int64:how) never fails {
+    if (process <= 1i64) { pass false; }
+    pass (raw answer_of(sys(SYS_KILL, process, is (how == DRIVER_STOPPED) : SIGSTOP : SIGKILL))) >= 0i64;
+};
+// The driver crashes, or answers no more. The window has to go on all the same
+pub func:inject_fault = bool(Tester->:t, int64:how) never fails {
+    UiStep:s = raw plain_step(STEP_FAULT);
+    s.a = how;
+    drop new_deed(t);
+    drop trace_step(t, s, string_bytes(""));
+    pass (raw hurt_process(raw driver_process(t), how));
+};

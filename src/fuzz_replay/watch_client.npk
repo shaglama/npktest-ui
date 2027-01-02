@@ -1,0 +1,61 @@
+mod:watch_client;
+
+// The other side of watch.npk: connects to a suite that runs, and takes its messages apart. What comes from there is trusted no more than a file is.
+use "../../../npkgui/src/system/os_files.npk".{answer_of, add_all, close_it, same_text};
+use "../store/words.npk".{number_at};
+
+fixed int64:SYS_READ = 0i64;
+fixed int64:SYS_SOCKET = 41i64;
+fixed int64:SYS_CONNECT = 42i64;
+fixed int64:CLOSES = 524288i64;                 // SOCK_CLOEXEC
+fixed int64:LARGEST = 268435456i64;             // of one message
+// -1 when nobody is there
+pub func:connect_to = int64(string:path) never fails {
+    fixed uint8[]:p = string_bytes(path);
+    if ((p.len == 0i64) || (p.len > 107i64)) { pass -1i64; }
+    buffer:at = buffer_new(110i64);
+    at[0i64] = 1u8;
+    for (int64:i in 0i64...p.len) { at[2i64 + i] = p[i]; }
+    int64:s = raw answer_of(sys(SYS_SOCKET, 1i64, 1i64 | CLOSES, 0i64));
+    if (s < 0i64) { pass -1i64; }
+    if ((raw answer_of(sys(SYS_CONNECT, s, at[0i64...110i64].ptr, 110i64))) < 0i64) { drop close_it(s); pass -1i64; }
+    pass s;
+};
+pub func:hang_up = NIL(int64:s) never fails { drop close_it(s); pass NIL; };
+#[derive(Copy)]
+pub enum:MessageKind = { Gone; Odd; Test; Frame; Said; New; };          // New: of a kind that came later than this
+pub struct:Message = { MessageKind:kind; int64:at_us; int64:frame; List<uint8>:bytes; };
+func:no_message = Message(MessageKind:k) never fails { pass Message{ kind: k, at_us: 0i64, frame: 0i64, bytes: raw list_init::<uint8>(1i64) }; };
+// So many bytes, or fewer when the other side has gone
+func:take_bytes = List<uint8>(int64:s, int64:n) never fails {
+    List<uint8>:o = raw list_init::<uint8>(is (n < 65536i64) : n + 1i64 : 65536i64);
+    buffer:b = buffer_new(65536i64);
+    while (o.count < n) decreases (n - o.count) {
+        int64:want = is (n - o.count < 65536i64) : n - o.count : 65536i64;
+        int64:got = raw answer_of(sys(SYS_READ, s, b[0i64...want].ptr, want));
+        if (got <= 0i64) { break; }
+        drop add_all(@o, b[0i64...got]);
+    }
+    pass move(o);
+};
+// Waits for the next one
+pub func:next_message = Message(int64:s) never fails {
+    List<uint8>:h = raw take_bytes(s, 16i64);
+    if (h.count == 0i64) { pass (raw no_message(MessageKind.Gone)); }
+    if (h.count < 16i64) { pass (raw no_message(MessageKind.Odd)); }
+    fixed uint8[]:head = h[0i64...16i64];
+    uint64:n = raw number_at(head, 8i64, 8i64);
+    if (((raw number_at(head, 4i64, 4i64)) != 0u64) || (n > (LARGEST =>! uint64))) { pass (raw no_message(MessageKind.Odd)); }
+    Message:m = raw no_message(MessageKind.New);
+    m.bytes = raw take_bytes(s, n =>! int64);
+    if (m.bytes.count != (n =>! int64)) { pass (raw no_message(MessageKind.Gone)); }
+    if (raw same_text(head[0i64...4i64], string_bytes("TEST"))) { m.kind = MessageKind.Test; }
+    if (raw same_text(head[0i64...4i64], string_bytes("SAID"))) { m.kind = MessageKind.Said; }
+    if (raw same_text(head[0i64...4i64], string_bytes("FRAM"))) {
+        if (m.bytes.count < 16i64) { pass (raw no_message(MessageKind.Odd)); }
+        m.kind = MessageKind.Frame;
+        m.at_us = ((raw number_at(m.bytes[0i64...m.bytes.count], 0i64, 8i64)) & 4611686018427387903u64) =>! int64;
+        m.frame = ((raw number_at(m.bytes[0i64...m.bytes.count], 8i64, 8i64)) & 4611686018427387903u64) =>! int64;
+    }
+    pass move(m);
+};

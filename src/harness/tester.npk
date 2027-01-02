@@ -1,0 +1,194 @@
+mod:tester;
+
+// A test and the one window that it looks at: the program's state is the test's own, and everything else is here. Nothing in it reads a clock, a font of the system or a setting of the user.
+use "../../../npkrender-scene/src/api/npkrender_scene_api.npk".{SceneRenderer, scene_renderer, RendererPolicy, DEFAULT_ASSET_LIMITS, Scene, new_scene, SurfaceId, NO_SURFACE};
+use "../../../npkgui/src/fonts/fonts.npk".{FontPolicy};
+use "../../../npkgui/src/text/paragraph.npk".{TextEngine, text_engine};
+use "../../../npkgui/src/system/os_files.npk".{add_all, same_text};
+use "../../../npkgui/src/ui/theme.npk".{Theme, ThemeKind, dark_theme, light_theme, contrast_theme};
+use "../../../npkgui/src/ui/events.npk".{UiEvents, ui_events, WishKind, WINDOW_ACTIVE, WINDOW_OWN_FRAME, WINDOW_MAY_MINIMIZE, WINDOW_MAY_MAXIMIZE};
+use "../../../npkgui/src/ui/icons.npk".{Icons, new_icons};
+use "../../../npkgui/src/ui/ui.npk".{Ui, UiNode, UiTools, new_ui, number_of_engine, number_of_session, number_of_icons, number_of_pictures, number_of_shaders, node_of_key};
+use "../../../npkgui/src/ui/access_tree.npk".{AccessNode, access_tree, role_name};
+use "../../../npkgui/src/ui/access_changes.npk".{name_by_words};
+use "../../../npkgui/src/ui/catalog.npk".{read_catalog, read_words};
+use "../contracts/test_types.npk".*;
+use "../fuzz_replay/watch.npk".{Watch, no_watch};
+pub use "../store/words.npk".{text_of};
+
+// What the program has asked of the window system or the desktop: see WishKind. Its bytes are `heard_bytes`
+#[derive(Copy)]
+pub struct:Heard = { WishKind:kind; int64:n; int64:a; int64:b; int64:from; int64:to; };
+// A rule that doesn't count for what is named so
+pub struct:Waiver = { string:rule; string:name; string:why; int64:used; };
+// A picture that is kept for the .npkreplay, as QOI: see keep_frame. Two that are the same have the same bytes
+#[derive(Copy)]
+pub struct:KeptFrame = { int64:frame; uint64:hash; int64:from; int64:to; };
+// What happens at a time that is still to come. Its text is a part of `later_bytes`
+#[derive(Copy)]
+pub struct:Later = { UiStep:step; bool:done; };
+pub struct:Tester = {
+    StageConfig:config;
+    // What draws. Lists, so that each stays where it is when this is moved: a window knows the address
+    List<SceneRenderer>:renderers; List<TextEngine>:engines; List<Icons>:icons; List<uint8>:stock;
+    Ui:ui; UiEvents:queue; Scene:scene;
+    SurfaceId:surface; SurfaceId:beside;        // the second is the GPU's, when both draw
+    string:driver; string:lavapipe;             // the helper of npkvulkan, and the manifest of Mesa's driver
+    bool:open; bool:closed; bool:asked_to_close;
+    bool:dirty;                                 // the window isn't as the last picture shows it
+    int64:now_us; int64:drawn_us;               // the clock, and the time of the last frame
+    buffer:pixels; int64:wide; int64:high; uint64:hash; int64:frames;       // the last picture: blue, green, red, alpha, multiplied by it
+    buffer:before;                              // and the one before, where a rule needs it
+    Scene:plain; SurfaceId:plain_on; buffer:under;                          // the window without its text, for who measures what that is written on
+    List<int64>:openers; int64:last_focus;      // who had the focus when each dialog came up that is open
+    bool:quiet;                                 // what happens now is part of a step that is in the trace
+    Trace:trace; int64:atom; int64:traced_us;   // what has happened, and up to when it is told
+    bool:early;                                 // the trace stands before the frame of that moment
+    int64:held;                                 // buttons, keys and fingers that are down, and a word of an input method: what comes now belongs to that
+    int64:mods;                                 // modifiers that somebody holds while they do something with the mouse
+    List<Later>:later; List<uint8>:later_bytes;
+    List<AccessNode>:tree; int64:tree_view;     // what a screen reader is told, and of which view
+    List<uint8>:clipboard; List<uint8>:chosen; List<uint8>:picture; List<uint8>:title;
+    List<Heard>:heard; List<uint8>:heard_bytes;
+    List<Waiver>:waivers;
+    // Why it has failed: a word for the kind of trouble, which stays the same while a trace is made shorter, and lines for who reads it
+    List<uint8>:rule; List<uint8>:said; int64:failed_step;
+    List<uint8>:warned;
+    List<uint8>:story;                          // how one comes there, as a scenario, where somebody has found it out: see fuzz
+    string:folder; string:suite; string:test; bool:updates;                 // where golden pictures are, and what they are called
+    List<KeptFrame>:kept; List<uint8>:kept_bytes; bool:left_out;            // the pictures so far, where the configuration asks for them, and whether the oldest had to go
+    List<uint8>:wanted;                         // the golden picture that the last one should have been, as QOI
+    List<uint8>:asked;                          // the names of those that were compared, each in a line
+    Watch:watch;                                // who looks on while it runs
+    uint64:own_fonts; uint64:added_fonts;       // what the fonts are: see fonts_hash
+};
+func:no_bytes = List<uint8>() never fails { pass (raw list_init::<uint8>(16i64)); };
+// Where what draws is. It is in a list of one, which nobody makes longer, so that the address holds as long as the tester does
+struct:HeldRenderer = { wild SceneRenderer->:at; };
+func:number_of_renderer = int64(SceneRenderer->:r) never fails { HeldRenderer:h = HeldRenderer{ at: r =>! wild SceneRenderer-> }; pass <-((@h) =>! wild int64->); };
+pub func:renderer_of = SceneRenderer->(Tester->:t) never fails { int64:n = raw number_of_renderer(@t.renderers[0i64]); pass ((#wild_ptr<SceneRenderer>(n)) =>! SceneRenderer->); };
+pub func:engine_at = TextEngine->(Tester->:t) never fails { int64:n = raw number_of_engine(@t.engines[0i64]); pass ((#wild_ptr<TextEngine>(n)) =>! TextEngine->); };
+pub func:tools_of = UiTools(Tester->:t) never fails {
+    pass UiTools{ engine: raw number_of_engine(@t.engines[0i64]), session: raw number_of_session(@t.renderers[0i64].assets.fonts), icons: raw number_of_icons(@t.icons[0i64]), pictures: raw number_of_pictures(@t.renderers[0i64].assets.pictures),
+                  shaders: raw number_of_shaders(@t.renderers[0i64].assets.shaders) };
+};
+pub func:theme_for = Theme(ThemeKind:k, bool:still) never fails {
+    Theme:m = is (k == ThemeKind.Light) : raw light_theme() : (is (k == ThemeKind.Contrast) : raw contrast_theme() : raw dark_theme());
+    m.still = still;
+    pass m;
+};
+func:policy_of = RendererPolicy(Backend:b) never fails { pass is (b == Backend.Processor) : RendererPolicy.OnlyProcessor : RendererPolicy.OnlyGpu; };
+pub func:tester = Tester(StageConfig:c) never fails {
+    List<SceneRenderer>:r = raw list_init::<SceneRenderer>(1i64);
+    drop list_push(@r, raw scene_renderer(raw policy_of(c.backend), DEFAULT_ASSET_LIMITS));
+    List<TextEngine>:e = raw list_init::<TextEngine>(1i64);
+    drop list_push(@e, raw text_engine(FontPolicy.BundledOnly));
+    List<Icons>:k = raw list_init::<Icons>(1i64);
+    drop list_push(@k, raw new_icons());
+    Tester:t = Tester{ config: c, renderers: move(r), engines: move(e), icons: move(k), stock: raw read_words(""), ui: raw new_ui(UiTools{ engine: 0i64, session: 0i64, icons: 0i64, pictures: 0i64, shaders: 0i64 }, raw theme_for(c.theme, c.still)),
+        queue: raw ui_events(), scene: raw new_scene(), surface: NO_SURFACE, beside: NO_SURFACE, driver: "", lavapipe: "", open: false, closed: false, asked_to_close: false, dirty: false, now_us: 0i64, drawn_us: 0i64, pixels: buffer_new(0i64), wide: 0i64, high: 0i64, hash: 0u64,
+        frames: 0i64, before: buffer_new(0i64), plain: raw new_scene(), plain_on: NO_SURFACE, under: buffer_new(0i64), openers: raw list_init::<int64>(1i64), last_focus: 0i64, quiet: false, trace: raw new_trace(), atom: 0i64, traced_us: 0i64, early: false, held: 0i64, mods: 0i64, later: raw list_init::<Later>(1i64), later_bytes: raw no_bytes(), tree: raw list_init::<AccessNode>(32i64), tree_view: -1i64, clipboard: raw no_bytes(), chosen: raw no_bytes(),
+        picture: raw no_bytes(), title: raw no_bytes(), heard: raw list_init::<Heard>(4i64), heard_bytes: raw no_bytes(), waivers: raw list_init::<Waiver>(1i64), rule: raw no_bytes(), said: raw no_bytes(), failed_step: -1i64, warned: raw no_bytes(), story: raw no_bytes(),
+        folder: "goldens", suite: "suite", test: "test", updates: false, kept: raw list_init::<KeptFrame>(1i64), kept_bytes: raw no_bytes(), left_out: false, wanted: raw no_bytes(), asked: raw no_bytes(), watch: raw no_watch(), own_fonts: 0u64, added_fonts: 0u64 };
+    pass move(t);
+};
+// A window as it is before anything has happened, and the clock at its beginning. What draws stays, and so do the fonts
+pub func:start_again = NIL(Tester->:t) never fails {
+    StageConfig:c = t.config;
+    // A test may have chosen another way to draw since the last one
+    t.renderers[0i64].policy = raw policy_of(c.backend);
+    if (t.surface.id != NO_SURFACE.id) { int64:i = t.surface.id & 4095i64; t.renderers[0i64].surfaces[i].only_here = c.backend != Backend.Lavapipe; t.renderers[0i64].surfaces[i].past.there = false; }
+    t.ui = raw new_ui(raw tools_of(t), raw theme_for(c.theme, c.still));
+    t.ui.stock_words = raw read_catalog(t.stock[0i64...t.stock.count]);
+    t.ui.width = c.width << 6i64;
+    t.ui.height = c.height << 6i64;
+    t.ui.scale_120 = c.scale_120;
+    t.ui.states = WINDOW_ACTIVE | WINDOW_OWN_FRAME | WINDOW_MAY_MINIMIZE | WINDOW_MAY_MAXIMIZE;
+    t.queue = raw ui_events();
+    t.trace = raw new_trace();
+    drop list_clear(@t.later); drop list_clear(@t.later_bytes); drop list_clear(@t.tree); drop list_clear(@t.clipboard); drop list_clear(@t.chosen); drop list_clear(@t.picture); drop list_clear(@t.title); drop list_clear(@t.heard); drop list_clear(@t.heard_bytes);
+    drop list_clear(@t.rule); drop list_clear(@t.said); drop list_clear(@t.warned);
+    drop list_clear(@t.openers); drop list_clear(@t.story); drop list_clear(@t.kept); drop list_clear(@t.kept_bytes); drop list_clear(@t.wanted);
+    t.left_out = false;
+    t.last_focus = 0i64;
+    t.quiet = false;
+    t.tree_view = -1i64;
+    t.atom = 0i64; t.traced_us = 0i64; t.early = false; t.held = 0i64; t.mods = 0i64; t.failed_step = -1i64; t.drawn_us = 0i64; t.frames = 0i64;
+    t.open = true;
+    t.closed = false; t.asked_to_close = false;
+    t.dirty = true;
+    drop set_clock(t, 0i64);
+    pass NIL;
+};
+pub func:set_clock = NIL(Tester->:t, int64:us) never fails { t.now_us = us; t.ui.now = CLOCK_BEGINS + (us * 1000i64); pass NIL; };
+// Microseconds since the window was opened
+pub func:clock_now_us = int64(Tester->:t) never fails { pass t.now_us; };
+
+// --- Saying why
+pub func:say = NIL(Tester->:t, string:line) never fails { drop add_all(@t.said, string_bytes(line)); drop list_push(@t.said, 10u8); pass NIL; };
+pub func:say_bytes = NIL(Tester->:t, fixed uint8[]:b) never fails { drop add_all(@t.said, b); drop list_push(@t.said, 10u8); pass NIL; };
+// The first trouble names the failure, and what comes after it is only said
+pub func:blame = NIL(Tester->:t, string:rule, string:line) never fails {
+    if (t.rule.count == 0i64) { drop add_all(@t.rule, string_bytes(rule)); t.failed_step = t.trace.steps.count; }
+    drop say(t, line);
+    pass NIL;
+};
+pub func:warn = NIL(Tester->:t, string:line) never fails { drop add_all(@t.warned, string_bytes(line)); drop list_push(@t.warned, 10u8); pass NIL; };
+// Whether a warning with this beginning was given before, as by a rule that looks at each frame
+pub func:is_warned = bool(Tester->:t, string:beginning) never fails {
+    int64:n = string_bytes(beginning).len;
+    int64:from = 0i64;
+    int64:i = 0i64;
+    while (i < t.warned.count) decreases (t.warned.count - i) {
+        if (t.warned[i] == 10u8) { if (i - from >= n) { if (raw same_text(t.warned[from...from + n], string_bytes(beginning))) { pass true; } } from = i + 1i64; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+// What a test expects and still isn't so was no trouble: see expect_gone
+pub func:forget_trouble = NIL(Tester->:t) never fails { drop list_clear(@t.rule); drop list_clear(@t.said); t.failed_step = -1i64; pass NIL; };
+
+// --- What is in the window, as a screen reader is told
+pub func:look_around = NIL(Tester->:t) never fails {
+    if (t.tree_view == t.ui.view) { pass NIL; }
+    t.tree = raw access_tree(@t.ui);
+    drop name_by_words(@t.ui, @t.tree);
+    t.tree_view = t.ui.view;
+    pass NIL;
+};
+// `button "Save"`
+pub func:called = string(Tester->:t, int64:node) never fails {
+    if ((node < 0i64) || (node >= t.ui.nodes.count)) { pass "nothing"; }
+    UiNode:n = t.ui.nodes[node];
+    string:name = raw text_of(t.ui.words[n.name_from...n.name_to]);
+    pass `&{raw role_name(n.role)} "&{name}"`;
+};
+pub func:called_key = string(Tester->:t, int64:key) never fails { if (key == 0i64) { pass "the window"; } pass (raw called(t, raw node_of_key(@t.ui, key))); };
+pub func:where_of = string(Tester->:t, int64:node) never fails { UiNode:n = t.ui.nodes[node]; pass `&{(n.width + 32i64) >> 6i64} x &{(n.height + 32i64) >> 6i64} at &{(n.x + 32i64) >> 6i64}, &{(n.y + 32i64) >> 6i64}`; };
+
+// An exception to a rule, for everything with this name, or for everything when it is "". Why it is one has to be said, and the report says it again. False when nobody did
+pub func:waive = bool(Tester->:t, string:rule, string:name, string:why) never fails {
+    int64:words = 0i64;
+    fixed uint8[]:b = string_bytes(why);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { if (b[i] > 32u8) { words = words + 1i64; } i = i + 1i64; }
+    if (words < 8i64) { drop blame(t, "waiver", `the exception from the rule &{rule} for "&{name}" has no reason`); pass false; }
+    drop list_push(@t.waivers, Waiver{ rule: string_concat(rule, ""), name: string_concat(name, ""), why: string_concat(why, ""), used: 0i64 });
+    pass true;
+};
+pub func:is_waived = bool(Tester->:t, string:rule, fixed uint8[]:name) never fails {
+    int64:i = 0i64;
+    while (i < t.waivers.count) decreases (t.waivers.count - i) {
+        bool:fits = (raw same_text(string_bytes(t.waivers[i].rule), string_bytes(rule))) && ((string_bytes(t.waivers[i].name).len == 0i64) || (raw same_text(string_bytes(t.waivers[i].name), name)));
+        if (fits) { t.waivers[i].used = t.waivers[i].used + 1i64; pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+// --- Who owns one. What a window describes may keep addresses in it, so it stays in one place, and everybody else has its address
+pub struct:Stage = { List<Tester>:one; };
+pub func:new_stage = Stage(StageConfig:c) never fails { List<Tester>:l = raw list_init::<Tester>(1i64); drop list_push(@l, raw tester(c)); pass Stage{ one: move(l) }; };
+struct:HeldTester = { wild Tester->:at; };
+func:number_of_tester = int64(Tester->:t) never fails { HeldTester:h = HeldTester{ at: t =>! wild Tester-> }; pass <-((@h) =>! wild int64->); };
+pub func:on_stage = Tester->(Stage->:s) never fails { int64:n = raw number_of_tester(@s.one[0i64]); pass ((#wild_ptr<Tester>(n)) =>! Tester->); };

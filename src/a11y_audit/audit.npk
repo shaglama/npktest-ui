@@ -1,0 +1,316 @@
+mod:audit;
+
+// Looks a window over as somebody does who has only a keyboard: Tab goes round through everything and is never caught, one always sees where it is, and Escape closes a dialog. Each rule that isn't kept is said, and not only the first one.
+use "../../../npkgui/src/app/program.npk".{Program};
+use "../../../npkgui/src/ui/events.npk".{Role, KEY_TAB, KEY_ESCAPE, MOD_SHIFT};
+use "../../../npkgui/src/ui/ui.npk".{Ui, UiNode, CLICKS, FOCUSES, OFF, HIDES, NO_STOP, NO_HITS, MODAL, node_of_key};
+use "../contracts/test_errors.npk".*;
+use "../contracts/test_types.npk".*;
+use "../harness/tester.npk".*;
+use "../harness/steps.npk".*;
+use "../harness/pump.npk".{settle_within, SETTLE_US};
+use "./contrast.npk".{ratio_of, SHAPES};
+use "./frame_rules.npk".{node_waived, is_of_frame};
+use "./targets.npk".{is_ring_enough, is_flush_ring};
+use "./text_contrast.npk".{look_at_text, look_at_shapes};
+
+pub fixed string:RULE_KEYBOARD = "keyboard";            // 2.1.1 and 2.1.2
+pub fixed string:RULE_VISIBLE = "focus-visible";        // 2.4.7
+pub fixed string:RULE_OBSCURED = "focus-not-obscured";  // 2.4.11, and 2.4.12 for AAA
+pub fixed string:RULE_APPEARANCE = "focus-appearance";  // 2.4.13
+fixed int64:AROUND = 8i64;                      // pixels outside of something that may belong to how its focus is shown
+func:lower = int64(int64:a, int64:b) pure never fails { pass is (a < b) : a : b; };
+func:higher = int64(int64:a, int64:b) pure never fails { pass is (a > b) : a : b; };
+
+// --- Stops: what Tab should come to
+func:top_layer = int64(Ui->:ui) never fails {
+    int64:l = ui.layers.count - 1i64;
+    while (l > 0i64) decreases l { if ((ui.nodes[ui.layers[l].node].flags & NO_HITS) == 0i64) { pass l; } l = l - 1i64; }
+    pass 0i64;
+};
+func:is_in_layer = bool(Ui->:ui, int64:node, int64:l) never fails { int64:k = node; while (k >= 0i64) decreases (k + 1i64) { if (ui.nodes[k].layer == l) { pass true; } k = ui.nodes[k].parent; } pass false; };
+func:is_stop = bool(Ui->:ui, int64:i, int64:l) never fails { UiNode:n = ui.nodes[i]; if (((n.flags & FOCUSES) == 0i64) || ((n.flags & (OFF | HIDES | NO_STOP)) != 0i64) || (n.width <= 0i64)) { pass false; } pass (raw is_in_layer(ui, i, l)); };
+func:all_stops = List<int64>(Ui->:ui) never fails {
+    List<int64>:o = raw list_init::<int64>(32i64);
+    int64:l = raw top_layer(ui);
+    int64:i = 0i64;
+    while (i < ui.nodes.count) decreases (ui.nodes.count - i) { if (raw is_stop(ui, i, l)) { drop list_push(@o, ui.nodes[i].key); } i = i + 1i64; }
+    pass move(o);
+};
+func:has = bool(List<int64>->:l, int64:v) never fails { int64:i = 0i64; while (i < l.count) decreases (l.count - i) { if ((<-l)[i] == v) { pass true; } i = i + 1i64; } pass false; };
+func:is_around = bool(Ui->:ui, int64:outer, int64:inner) never fails { int64:k = inner; while (k >= 0i64) decreases (k + 1i64) { if (k == outer) { pass true; } k = ui.nodes[k].parent; } pass false; };
+// Things that Tab goes past are reached with the arrow keys, from something around them that it stops at, or from another one of the same list. So is what only a pointer can press
+func:look_for_lost = bool(Tester->:t) never fails {
+    int64:l = raw top_layer(@t.ui);
+    bool:good = true;
+    int64:i = 0i64;
+    while (i < t.ui.nodes.count) decreases (t.ui.nodes.count - i) {
+        UiNode:n = t.ui.nodes[i];
+        bool:asks = is ((n.flags & FOCUSES) != 0i64) : (n.flags & NO_STOP) != 0i64 : ((n.flags & CLICKS) != 0i64) && (n.role != Role.None);
+        asks = asks && ((n.flags & (OFF | HIDES)) == 0i64) && (n.width > 0i64);
+        if (asks) { asks = (raw is_in_layer(@t.ui, i, l)) && !(raw is_of_frame(@t.ui, @n)); }
+        if (asks) {
+            int64:outer = n.parent;
+            while (outer >= 0i64) decreases (outer + 1i64) { if (t.ui.nodes[outer].role != Role.None) { break; } outer = t.ui.nodes[outer].parent; }
+            bool:reached = false;
+            int64:k = 0i64;
+            while ((k < t.ui.nodes.count) && !reached) decreases (t.ui.nodes.count - k) { if (raw is_stop(@t.ui, k, l)) { reached = (raw is_around(@t.ui, outer, k)) || (raw is_around(@t.ui, k, i)) || (raw is_around(@t.ui, i, k)); } k = k + 1i64; }
+            if (!reached && !(raw node_waived(t, RULE_KEYBOARD, i))) { good = false; drop blame(t, RULE_KEYBOARD, `&{RULE_KEYBOARD} (2.1.1): no key gets to &{raw called(t, i)}, &{raw where_of(t, i)}`); }
+        }
+        i = i + 1i64;
+    }
+    pass good;
+};
+
+// --- Keys that aren't in the trace
+func:tap_key<P: Program> = NIL(Tester->:t, P->:p, int64:key, int64:mods) never fails {
+    UiStep:s = raw plain_step(STEP_KEY_DOWN);
+    s.a = key; s.b = key; s.c = mods;
+    drop perform(t, p, s, string_bytes(""));
+    s.kind = STEP_KEY_UP;
+    drop perform(t, p, s, string_bytes(""));
+    pass NIL;
+};
+func:put_focus<P: Program> = NIL(Tester->:t, P->:p, int64:key, bool:ring) never fails { t.ui.focus = key; t.ui.ring = ring; drop view_again(t, p); pass NIL; };
+// One more time Tab, and whether it has led on. Out of something that writes with Tab, Escape leads first
+func:go_on<P: Program> = bool(Tester->:t, P->:p, bool:back, bool:alone) never fails {
+    int64:was = t.ui.focus;
+    drop tap_key(t, p, KEY_TAB, is (back) : MOD_SHIFT : 0i64);
+    if ((t.ui.focus != was) || alone) { pass true; }
+    int64:layers = t.ui.layers.count;
+    drop tap_key(t, p, KEY_ESCAPE, 0i64);
+    if (t.ui.layers.count < layers) { pass false; }
+    drop tap_key(t, p, KEY_TAB, is (back) : MOD_SHIFT : 0i64);
+    pass t.ui.focus != was;
+};
+
+// --- What one sees of the focus
+func:is_over = bool(Ui->:ui, int64:node, int64:other) never fails {
+    if (((ui.nodes[other].back >> 24u32) < 128u32) || ((ui.nodes[other].flags & HIDES) != 0i64)) { pass false; }
+    int64:a = ui.nodes[node].layer;
+    int64:b = ui.nodes[other].layer;
+    if ((b < a) || ((b == a) && (other < node))) { pass false; }
+    pass !(raw is_around(ui, node, other)) && !(raw is_around(ui, other, node));
+};
+#[derive(Copy)]
+struct:Shown = { int64:all; int64:covered; int64:by; };
+// Looks at a point every four pixels: how many there are, and how many of them lie outside of what can be seen or under something else
+func:look_through = Shown(Ui->:ui, int64:node) never fails {
+    UiNode:n = ui.nodes[node];
+    Shown:s = Shown{ all: 0i64, covered: 0i64, by: -1i64 };
+    int64:y = n.y + 64i64;
+    while (y < n.y + n.height) decreases (n.y + n.height - y) {
+        int64:x = n.x + 64i64;
+        while (x < n.x + n.width) decreases (n.x + n.width - x) {
+            s.all = s.all + 1i64;
+            bool:under = (x < 0i64) || (y < 0i64) || (x >= ui.width) || (y >= ui.height) || (x < n.seen.x0) || (x >= n.seen.x1) || (y < n.seen.y0) || (y >= n.seen.y1);
+            int64:k = ui.nodes.count - 1i64;
+            while ((k >= 0i64) && !under) decreases (k + 1i64) {
+                UiNode:o = ui.nodes[k];
+                if ((x >= o.x) && (y >= o.y) && (x < o.x + o.width) && (y < o.y + o.height) && (x >= o.seen.x0) && (x < o.seen.x1) && (y >= o.seen.y0) && (y < o.seen.y1)) { if (raw is_over(ui, node, k)) { under = true; s.by = k; } }
+                k = k - 1i64;
+            }
+            if (under) { s.covered = s.covered + 1i64; }
+            x = x + 256i64;
+        }
+        y = y + 256i64;
+    }
+    pass s;
+};
+func:color_at = uint32(buffer->:p, int64:i) never fails { uint8[]:b = (<-p)[4i64 * i...(4i64 * i) + 4i64]; pass ((b[2i64] => uint32) << 16u32) | ((b[1i64] => uint32) << 8u32) | (b[0i64] => uint32); };
+#[derive(Copy)]
+struct:Changed = { int64:any_way; int64:clearly; int64:at_edge; };
+// Pixels that the focus changes, in the box and a little around it: all of them, those that change by 3:1, and those of these in the outermost two pixels of the box
+func:count_changed = Changed(Tester->:t, UiNode->:n) never fails {
+    int64:q = t.ui.scale_120;
+    int64:x0 = (n.x * q) / 7680i64; int64:y0 = (n.y * q) / 7680i64;
+    int64:x1 = ((n.x + n.width) * q) / 7680i64; int64:y1 = ((n.y + n.height) * q) / 7680i64;
+    int64:more = (AROUND * q) / 120i64;
+    int64:edge = (2i64 * q) / 120i64;
+    Changed:c = Changed{ any_way: 0i64, clearly: 0i64, at_edge: 0i64 };
+    int64:y = raw higher(y0 - more, 0i64);
+    while (y < (raw lower(y1 + more, t.high))) decreases (t.high - y) {
+        int64:x = raw higher(x0 - more, 0i64);
+        while (x < (raw lower(x1 + more, t.wide))) decreases (t.wide - x) {
+            uint32:a = raw color_at(@t.before, (y * t.wide) + x);
+            uint32:b = raw color_at(@t.pixels, (y * t.wide) + x);
+            if (a != b) {
+                c.any_way = c.any_way + 1i64;
+                if ((raw ratio_of(a, b)) >= SHAPES) {
+                    c.clearly = c.clearly + 1i64;
+                    bool:inside = (x >= x0) && (y >= y0) && (x < x1) && (y < y1);
+                    if (inside && ((x < x0 + edge) || (y < y0 + edge) || (x >= x1 - edge) || (y >= y1 - edge))) { c.at_edge = c.at_edge + 1i64; }
+                }
+            }
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass c;
+};
+// The window with the focus on this thing, and without it
+async func:look_at_focus<P: Program> = bool(Tester->:t, P->:p, int64:key, List<int64>->:stops) {
+    bool:good = true;
+    bool:aaa = t.config.level == WcagLevel.AAA;
+    // Without it first. A dialog doesn't let go of the focus: then it is on the thing that is farthest away
+    discard(relay (await settle_within(t, p, SETTLE_US)));
+    int64:at = raw node_of_key(@t.ui, key);
+    if (at < 0i64) { pass true; }
+    Shown:s = raw look_through(@t.ui, at);
+    if ((s.all > 0i64) && ((s.covered == s.all) || (aaa && (s.covered > 0i64)))) {
+        if (!(raw node_waived(t, RULE_OBSCURED, at))) {
+            good = false;
+            string:how_much = is (s.covered == s.all) : "" : " partly";
+            string:by = is (s.by >= 0i64) : ` under &{raw called(t, s.by)}` : ` outside of what can be seen`;
+            drop blame(t, RULE_OBSCURED, `&{RULE_OBSCURED} (&{is (aaa) : "2.4.12" : "2.4.11"}): &{raw called(t, at)}, &{raw where_of(t, at)}, has the focus and is&{how_much}&{by}`);
+        }
+    }
+    if (!t.config.draws) { pass good; }
+    UiNode:n = t.ui.nodes[at];
+    drop put_focus(t, p, 0i64, false);
+    if (t.ui.focus != 0i64) {
+        int64:far = 0i64;
+        int64:best = -1i64;
+        int64:i = 0i64;
+        while (i < stops.count) decreases (stops.count - i) {
+            int64:k = raw node_of_key(@t.ui, (<-stops)[i]);
+            if ((k >= 0i64) && ((<-stops)[i] != key)) { int64:dx = t.ui.nodes[k].x - n.x; int64:dy = t.ui.nodes[k].y - n.y; if ((dx * dx) + (dy * dy) > best) { best = (dx * dx) + (dy * dy); far = (<-stops)[i]; } }
+            i = i + 1i64;
+        }
+        if (far == 0i64) { drop put_focus(t, p, key, true); pass good; }
+        drop put_focus(t, p, far, true);
+    }
+    discard(relay (await settle_within(t, p, SETTLE_US)));
+    if (t.before.len != t.pixels.len) { t.before = buffer_new(t.pixels.len); }
+    for (int64:i in 0i64...t.pixels.len) { t.before[i] = t.pixels[i]; }
+    drop put_focus(t, p, key, true);
+    discard(relay (await settle_within(t, p, SETTLE_US)));
+    at = raw node_of_key(@t.ui, key);
+    if (at < 0i64) { pass good; }
+    n = t.ui.nodes[at];
+    if (t.before.len != t.pixels.len) { pass good; }
+    Changed:c = raw count_changed(t, @n);
+    if (c.any_way == 0i64) {
+        if (!(raw node_waived(t, RULE_VISIBLE, at))) { good = false; drop blame(t, RULE_VISIBLE, `&{RULE_VISIBLE} (2.4.7): &{raw called(t, at)}, &{raw where_of(t, at)}, looks the same with the focus as without it`); }
+    }
+    else if (aaa) {
+        int64:w = n.width >> 6i64;
+        int64:h = n.height >> 6i64;
+        int64:scale = t.ui.scale_120 * t.ui.scale_120;
+        int64:ring = (c.clearly * 14400i64) / scale;
+        int64:edge = (c.at_edge * 14400i64) / scale;
+        if (!(raw is_ring_enough(ring, w, h, n.radius)) && !(raw is_flush_ring(edge, w, h, n.radius)) && !(raw node_waived(t, RULE_APPEARANCE, at))) {
+            good = false;
+            drop blame(t, RULE_APPEARANCE, `&{RULE_APPEARANCE} (2.4.13): the focus changes &{ring} pixels of &{raw called(t, at)}, &{raw where_of(t, at)}, by 3:1 or more: fewer than a line of 2 pixels around it has`);
+        }
+    }
+    pass good;
+};
+
+// --- Round through the window
+async func:walk<P: Program> = bool(Tester->:t, P->:p) {
+    bool:good = raw look_for_lost(t);
+    List<int64>:stops = raw all_stops(@t.ui);
+    if (stops.count == 0i64) { pass good; }
+    drop put_focus(t, p, 0i64, false);
+    List<int64>:met = raw list_init::<int64>(stops.count + 1i64);
+    int64:most = (2i64 * stops.count) + 8i64;
+    bool:round = false;
+    // A dialog has given it to its first thing already
+    if (t.ui.focus == 0i64) { discard(raw go_on(t, p, false, true)); }
+    while (!round && (most > 0i64)) decreases most {
+        most = most - 1i64;
+        int64:here = t.ui.focus;
+        if (here == 0i64) { break; }
+        drop list_push(@met, here);
+        bool:seen = relay (await look_at_focus(t, p, here, @stops));
+        if (!seen) { good = false; }
+        if (t.ui.focus != here) { drop put_focus(t, p, here, true); }
+        if (!(raw go_on(t, p, false, stops.count == 1i64))) {
+            int64:at = raw node_of_key(@t.ui, here);
+            bool:excused = false;
+            if (at >= 0i64) { excused = raw node_waived(t, RULE_KEYBOARD, at); }
+            if (!excused) { good = false; drop blame(t, RULE_KEYBOARD, `&{RULE_KEYBOARD} (2.1.2): who is in &{raw called_key(t, here)} doesn't get out of it with Tab, nor with Escape and then Tab`); }
+            pass good;
+        }
+        round = raw has(@met, t.ui.focus);
+    }
+    if (round && (t.ui.focus != met[0i64])) { good = false; drop blame(t, RULE_KEYBOARD, `&{RULE_KEYBOARD} (2.1.2): Tab goes round without coming back to &{raw called_key(t, met[0i64])}: after &{raw called_key(t, met[met.count - 1i64])} comes &{raw called_key(t, t.ui.focus)} again`); pass good; }
+    List<int64>:now = raw all_stops(@t.ui);
+    int64:i = 0i64;
+    while (i < now.count) decreases (now.count - i) {
+        if ((raw has(@stops, now[i])) && !(raw has(@met, now[i]))) {
+            int64:at = raw node_of_key(@t.ui, now[i]);
+            if (!(raw node_waived(t, RULE_KEYBOARD, at))) { good = false; drop blame(t, RULE_KEYBOARD, `&{RULE_KEYBOARD} (2.1.1): Tab never comes to &{raw called(t, at)}, &{raw where_of(t, at)}`); }
+        }
+        i = i + 1i64;
+    }
+    if (!good) { pass false; }
+    // And back again
+    i = met.count - 1i64;
+    while (i > 0i64) decreases i {
+        discard(raw go_on(t, p, true, met.count == 1i64));
+        if (t.ui.focus != met[i]) { drop blame(t, RULE_KEYBOARD, `&{RULE_KEYBOARD} (2.4.3): Shift+Tab comes to &{raw called_key(t, t.ui.focus)}, and Tab came to &{raw called_key(t, met[i])} there`); pass false; }
+        i = i - 1i64;
+    }
+    pass true;
+};
+// A dialog closes with Escape, and who opened it has the focus again
+func:leave_dialog<P: Program> = bool(Tester->:t, P->:p) never fails {
+    int64:n = t.openers.count;
+    if (n == 0i64) { pass true; }
+    int64:l = raw top_layer(@t.ui);
+    string:name = raw called(t, t.ui.layers[l].node);
+    int64:opener = t.openers[n - 1i64];
+    drop tap_key(t, p, KEY_ESCAPE, 0i64);
+    if (t.openers.count >= n) { drop tap_key(t, p, KEY_ESCAPE, 0i64); }
+    if (t.openers.count >= n) { drop blame(t, RULE_KEYBOARD, `&{RULE_KEYBOARD} (2.1.2): Escape doesn't close &{name}`); pass false; }
+    if ((opener != 0i64) && (t.ui.focus != opener) && ((raw node_of_key(@t.ui, opener)) >= 0i64)) { drop blame(t, RULE_KEYBOARD, `&{RULE_KEYBOARD} (2.4.3): after &{name} is closed &{raw called_key(t, t.ui.focus)} has the focus, and not &{raw called_key(t, opener)}, which had it before`); pass false; }
+    pass true;
+};
+pub async func:audit_step<P: Program> = NIL(Tester->:t, P->:p, int64:how) {
+    t.quiet = true;
+    bool:text = relay (await look_at_text(t));
+    bool:keys = true;
+    if (how > 0i64) {
+        drop look_at_shapes(t);
+        int64:focus = t.ui.focus;
+        bool:ring = t.ui.ring;
+        keys = relay (await walk(t, p));
+        if (t.openers.count > 0i64) { if (!(raw leave_dialog(t, p))) { keys = false; } }
+        else { drop put_focus(t, p, focus, ring); }
+        discard(relay (await settle_within(t, p, SETTLE_US)));
+    }
+    t.quiet = false;
+    t.traced_us = t.now_us;
+    if (!text || !keys) { fail ETuiViolation; }
+    pass NIL;
+};
+// All rules, once the window is still. It presses Tab through everything there is, which a program may notice, and closes the dialog that is open. That isn't a certificate: whether a name says the right thing, and much else, only a person can tell
+pub async func:audit<P: Program> = NIL(Tester->:t, P->:p) {
+    discard(relay (await settle_within(t, p, SETTLE_US)));
+    UiStep:s = raw plain_step(STEP_AUDIT);
+    s.a = 1i64;
+    drop new_deed(t);
+    drop trace_step(t, s, string_bytes(""));
+    relay (await audit_step(t, p, 1i64));
+    pass NIL;
+};
+// Frame after frame until nothing moves any more, and then whether one can read everything
+pub async func:settle<P: Program> = NIL(Tester->:t, P->:p) {
+    discard(relay (await settle_within(t, p, SETTLE_US)));
+    if (!t.config.rules || !t.config.draws) { pass NIL; }
+    UiStep:s = raw plain_step(STEP_AUDIT);
+    drop new_deed(t);
+    drop trace_step(t, s, string_bytes(""));
+    relay (await audit_step(t, p, 0i64));
+    pass NIL;
+};
+// The same as a trace has it: `how` as in STEP_AUDIT
+pub async func:audit_again<P: Program> = NIL(Tester->:t, P->:p, int64:how) {
+    UiStep:s = raw plain_step(STEP_AUDIT);
+    s.a = how;
+    drop trace_step(t, s, string_bytes(""));
+    relay (await audit_step(t, p, how));
+    pass NIL;
+};

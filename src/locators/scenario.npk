@@ -1,0 +1,236 @@
+mod:scenario;
+
+// A scenario is a text that says step by step what somebody does and what they see then. Who can't read the program can read it, and it can come from a file:
+//
+//     click button "Save"
+//     type Hello
+//     key Ctrl+S
+//     expect status "Saved"
+//     expect no dialog
+//
+// Each line is a step; an empty one and one that begins with # say nothing. WORDS has all of them.
+use "../../../npkgui/src/app/program.npk".{Program};
+use "../../../npkgui/src/system/os_files.npk".{add_all, same_text};
+use "../../../npkgui/src/ui/access_tree.npk".{role_name};
+use "../../../npkgui/src/ui/events.npk".{Role, BUTTON_LEFT, KeyChords, key_chords};
+use "../../../npkgui/src/ui/theme.npk".{ThemeKind};
+use "../a11y_audit/audit.npk".{audit, settle};
+use "../contracts/test_errors.npk".*;
+use "../contracts/test_types.npk".*;
+use "../fuzz_replay/step_words.npk".{STEP_WORDS};
+use "../harness/play.npk".{play_step};
+use "../harness/work.npk".{let_work};
+use "../harness/pump.npk".{pump, pump_us};
+use "../harness/steps.npk".{new_deed};
+use "../harness/tester.npk".*;
+use "../perceptual/expect_picture.npk".{expect_picture};
+use "../store/words.npk".*;
+use "./find.npk".*;
+use "./input.npk".*;
+
+pub fixed string:WORDS = "click THING | double click THING | right click THING | tap THING | hover THING | drag THING onto THING | drag THING by X Y | wheel THING by X Y | focus THING | show THING | holding Ctrl+Shift and then any of these\ntype TEXT | key KEYS | hold KEYS MS | compose TEXT | commit TEXT | cancel | copy TEXT (in another program) | paste TEXT\nresize WIDTH HEIGHT | scale PERCENT | theme dark, light or contrast | close\nwait MS | frame | settle | work (what the program has its threads do) | audit | picture NAME | step KIND X Y A B C \"TEXT\" (as failures are written down)\nexpect THING | expect no THING | expect COUNT THING | expect value \"TEXT\" in THING | expect focus THING | expect usable THING | expect unusable THING | expect title \"TEXT\" | expect clipboard \"TEXT\"\n\nA THING is a role, or `anything`, then its name in quotes if it needs one, `with \"PART\"` for a part of its name or value, and `number N` when there are more than one.";
+fixed Role[46]:ROLES = [Role.Window, Role.Group, Role.Label, Role.Heading, Role.Link, Role.Image, Role.Button, Role.ToggleButton, Role.CheckBox, Role.Switch, Role.RadioGroup, Role.RadioButton, Role.Slider, Role.SpinButton, Role.ProgressBar, Role.Meter,
+    Role.TextBox, Role.TextArea, Role.SearchBox, Role.ComboBox, Role.ListBox, Role.Option, Role.MenuBar, Role.Menu, Role.MenuItem, Role.MenuItemCheckBox, Role.ToolBar, Role.TabList, Role.Tab, Role.TabPanel, Role.Tree, Role.TreeItem, Role.Table, Role.Row, Role.Cell,
+    Role.ColumnHeader, Role.Dialog, Role.Alert, Role.Status, Role.ToolTip, Role.ScrollBar, Role.Separator, Role.Document, Role.Code, Role.Canvas, Role.None];
+
+// --- Reading a line
+struct:LineReader = { List<uint8>:b; int64:at; };
+func:skip = NIL(LineReader->:r) never fails { while ((r.at < r.b.count) && (r.b[r.at] == 32u8)) decreases (r.b.count - r.at) { r.at = r.at + 1i64; } pass NIL; };
+func:at_stop = bool(LineReader->:r) never fails { drop skip(r); pass r.at >= r.b.count; };
+// Whether these words come next. Then they are behind
+func:takes = bool(LineReader->:r, string:words) never fails {
+    drop skip(r);
+    fixed uint8[]:w = string_bytes(words);
+    if (r.at + w.len > r.b.count) { pass false; }
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) { if (r.b[r.at + i] != w[i]) { pass false; } i = i + 1i64; }
+    if (r.at + w.len < r.b.count) { if (r.b[r.at + w.len] != 32u8) { pass false; } }
+    r.at = r.at + w.len;
+    pass true;
+};
+struct:Said = { bool:good; string:text; int64:number; };
+// What is between two quotes. \" and \\ stand for what comes second, \n for a new line, and \x1b for the byte with this number
+func:quoted = Said(LineReader->:r) never fails {
+    drop skip(r);
+    Said:s = Said{ good: false, text: "", number: 0i64 };
+    if (r.at >= r.b.count) { pass move(s); }
+    if (r.b[r.at] != 34u8) { pass move(s); }
+    List<uint8>:o = raw list_init::<uint8>(32i64);
+    int64:i = r.at + 1i64;
+    while (i < r.b.count) decreases (r.b.count - i) {
+        uint8:c = r.b[i];
+        if (c == 34u8) { r.at = i + 1i64; s.good = true; s.text = raw owned(o[0i64...o.count]); break; }
+        if ((c == 92u8) && (i + 1i64 < r.b.count)) {
+            i = i + 1i64;
+            c = is (r.b[i] == 110u8) : 10u8 : r.b[i];
+            if ((c == 120u8) && (i + 2i64 < r.b.count)) { HexNumber:x = raw number_of_hex(r.b[(i + 1i64)...(i + 3i64)]); if (x.good) { c = x.value =>! uint8; i = i + 2i64; } }
+        }
+        drop list_push(@o, c);
+        i = i + 1i64;
+    }
+    pass move(s);
+};
+func:numeral = Said(LineReader->:r) never fails {
+    drop skip(r);
+    int64:i = r.at;
+    while (i < r.b.count) decreases (r.b.count - i) { if (r.b[i] == 32u8) { break; } i = i + 1i64; }
+    Number:n = raw number_of(r.b[r.at...i]);
+    if (n.good) { r.at = i; }
+    pass Said{ good: n.good, text: "", number: n.value };
+};
+// The rest of the line as it is, without the one space before it
+func:rest = string(LineReader->:r) never fails { if (r.at < r.b.count) { r.at = r.at + 1i64; } int64:from = r.at; r.at = r.b.count; pass (raw owned(r.b[from...r.b.count])); };
+func:one_word = string(LineReader->:r) never fails {
+    drop skip(r);
+    int64:i = r.at;
+    while (i < r.b.count) decreases (r.b.count - i) { if (r.b[i] == 32u8) { break; } i = i + 1i64; }
+    int64:from = r.at;
+    r.at = i;
+    pass (raw owned(r.b[from...i]));
+};
+func:odd = NIL(Tester->:t, string:why) { drop blame(t, "scenario", why); fail ETuiScenario; };
+// A role of two words is looked for before one that is only its first: `menu item` and `menu`
+func:thing = Locator(Tester->:t, LineReader->:r) {
+    Locator:l = raw anything();
+    if (!(raw takes(r, "anything"))) {
+        int64:best = -1i64;
+        int64:longest = 0i64;
+        int64:was = r.at;
+        int64:i = 0i64;
+        while (i < 45i64) decreases (45i64 - i) {
+            string:name = raw role_name(ROLES[i]);
+            r.at = was;
+            if (string_bytes(name).len > longest) { if (raw takes(r, name)) { best = i; longest = string_bytes(name).len; } }
+            i = i + 1i64;
+        }
+        r.at = was;
+        if (best < 0i64) { string:w = raw one_word(r); relay odd(t, `"&{w}" isn't a role`); }
+        string:name = raw role_name(ROLES[best]);
+        discard(raw takes(r, name));
+        l.any_role = false;
+        l.role = ROLES[best];
+    }
+    bool:part = raw takes(r, "with");
+    Said:s = raw quoted(r);
+    if (part && !s.good) { relay odd(t, "after `with` comes a part of a name in quotes"); }
+    if (s.good) { l.fits = is (part) : NameFits.Has : NameFits.Same; l.name = string_concat(s.text, ""); }
+    if (raw takes(r, "number")) { Said:n = raw numeral(r); if (!n.good || (n.number < 1i64)) { relay odd(t, "after `number` comes which one it is, from 1"); } l.nth = n.number; }
+    pass move(l);
+};
+func:amount = int64(Tester->:t, LineReader->:r, string:what) { Said:n = raw numeral(r); if (!n.good) { relay odd(t, `&{what} has to be a number`); } pass n.number; };
+func:text_here = string(Tester->:t, LineReader->:r) { Said:s = raw quoted(r); if (!s.good) { relay odd(t, "a text in quotes has to come here"); } pass string_concat(s.text, ""); };
+
+// --- Doing it
+func:expects = NIL(Tester->:t, LineReader->:r) {
+    if (raw takes(r, "no")) { relay expect_gone(t, relay thing(t, r)); pass NIL; }
+    if (raw takes(r, "value")) { string:v = relay text_here(t, r); if (!(raw takes(r, "in"))) { relay odd(t, "after the value comes `in`, and where it is"); } relay expect_value(t, relay thing(t, r), v); pass NIL; }
+    if (raw takes(r, "focus")) { relay expect_focused(t, relay thing(t, r)); pass NIL; }
+    if (raw takes(r, "usable")) { relay expect_usable(t, relay thing(t, r), true); pass NIL; }
+    if (raw takes(r, "unusable")) { relay expect_usable(t, relay thing(t, r), false); pass NIL; }
+    if (raw takes(r, "title")) { string:v = relay text_here(t, r); relay expect_title(t, v); pass NIL; }
+    if (raw takes(r, "clipboard")) { string:v = relay text_here(t, r); relay expect_clipboard(t, v); pass NIL; }
+    Said:n = raw numeral(r);
+    if (n.good) { relay expect_count(t, relay thing(t, r), n.number); pass NIL; }
+    relay expect_seen(t, relay thing(t, r));
+    pass NIL;
+};
+async func:do_line<P: Program> = NIL(Tester->:t, P->:p, LineReader->:r) {
+    int64:held = t.mods;
+    if (raw takes(r, "holding")) {
+        string:w = raw one_word(r);
+        string:k = `&{w}+a`;
+        KeyChords:c = raw key_chords(string_bytes(k));
+        if (!c.ok || (c.first.mods == 0i64)) { relay odd(t, "after `holding` come modifiers, as in `holding Ctrl+Shift click button \"Save\"`"); }
+        drop hold_mods(t, c.first.mods);
+    }
+    if (raw takes(r, "expect")) { relay expects(t, r); }
+    else if (raw takes(r, "click")) { relay click(t, p, relay thing(t, r)); }
+    else if (raw takes(r, "double click")) { relay double_click(t, p, relay thing(t, r)); }
+    else if (raw takes(r, "right click")) { relay click_right(t, p, relay thing(t, r)); }
+    else if (raw takes(r, "tap")) { relay tap(t, p, relay thing(t, r)); }
+    else if (raw takes(r, "hover")) { relay hover(t, p, relay thing(t, r)); }
+    else if (raw takes(r, "focus")) { relay focus_on(t, p, relay thing(t, r)); }
+    else if (raw takes(r, "show")) { relay bring_into_view(t, p, relay thing(t, r)); }
+    else if (raw takes(r, "drag")) {
+        Locator:a = relay thing(t, r);
+        if (raw takes(r, "onto")) { relay drag_onto(t, p, move(a), relay thing(t, r)); }
+        else if (raw takes(r, "by")) { int64:dx = relay amount(t, r, "how far to the right"); int64:dy = relay amount(t, r, "how far down"); relay drag_by(t, p, move(a), dx, dy); }
+        else { relay odd(t, "after what is dragged comes `onto` and a thing, or `by` and two numbers"); }
+    }
+    else if (raw takes(r, "wheel")) {
+        Locator:a = relay thing(t, r);
+        if (!(raw takes(r, "by"))) { relay odd(t, "after what is scrolled comes `by` and two numbers"); }
+        int64:dx = relay amount(t, r, "how far to the right");
+        int64:dy = relay amount(t, r, "how far down");
+        relay wheel_over(t, p, move(a), dx, dy);
+    }
+    else if (raw takes(r, "type")) { string:s = raw rest(r); drop type_in(t, p, s); }
+    else if (raw takes(r, "key")) { string:s = raw one_word(r); relay press(t, p, s); }
+    else if (raw takes(r, "hold")) { string:s = raw one_word(r); int64:ms = relay amount(t, r, "how long"); relay hold_key(t, p, s, ms * 1000i64); }
+    else if (raw takes(r, "compose")) { string:s = raw rest(r); drop compose(t, p, s, string_bytes(s).len); }
+    else if (raw takes(r, "commit")) { string:s = raw rest(r); drop commit(t, p, s); }
+    else if (raw takes(r, "cancel")) { drop give_up_composing(t, p); }
+    else if (raw takes(r, "copy")) { string:s = raw rest(r); drop fill_clipboard(t, p, s); }
+    else if (raw takes(r, "paste")) { string:s = raw rest(r); drop paste_bytes(t, p, string_bytes(s)); }
+    else if (raw takes(r, "resize")) { int64:w = relay amount(t, r, "the width"); int64:h = relay amount(t, r, "the height"); if ((w < 1i64) || (h < 1i64) || (w > 8192i64) || (h > 8192i64)) { relay odd(t, "a window has 1 to 8192 pixels each way"); } drop resize(t, p, w, h); }
+    else if (raw takes(r, "scale")) { int64:s = relay amount(t, r, "the scale in percent"); if ((s < 50i64) || (s > 800i64)) { relay odd(t, "a scale is 50 to 800 percent"); } drop set_scale(t, p, (s * 120i64) / 100i64); }
+    else if (raw takes(r, "theme")) {
+        if (raw takes(r, "dark")) { drop set_theme(t, p, ThemeKind.Dark); } else if (raw takes(r, "light")) { drop set_theme(t, p, ThemeKind.Light); } else if (raw takes(r, "contrast")) { drop set_theme(t, p, ThemeKind.Contrast); }
+        else { relay odd(t, "a theme is dark, light or contrast"); }
+    }
+    else if (raw takes(r, "close")) { drop ask_to_close(t, p); }
+    else { relay (await do_time(t, p, r)); t.mods = held; pass NIL; }
+    if (!(raw at_stop(r))) { string:w = raw one_word(r); relay odd(t, `nobody knows what "&{w}" means at the end`); }
+    t.mods = held;
+    pass NIL;
+};
+// `step KIND X Y A B C "TEXT"`: a step of a trace as it is, which is how failures are written down. See test_types for what the numbers mean
+func:step_here = Trace(Tester->:t, LineReader->:r) {
+    Trace:o = raw new_trace();
+    UiStep:s = raw plain_step(0i64);
+    string:w = raw one_word(r);
+    int64:k = 1i64;
+    while (k <= LAST_STEP) decreases (LAST_STEP + 1i64 - k) { if (raw same_text(string_bytes(STEP_WORDS[k]), string_bytes(w))) { s.kind = k; } k = k + 1i64; }
+    if (s.kind == 0i64) { relay odd(t, `"&{w}" isn't a kind of step`); }
+    int64[5]:n = [];
+    k = 0i64;
+    while (k < 5i64) decreases (5i64 - k) { Said:v = raw numeral(r); if (!v.good) { break; } n[k] = v.number; k = k + 1i64; }
+    s.x = n[0i64]; s.y = n[1i64]; s.a = n[2i64]; s.b = n[3i64]; s.c = n[4i64];
+    Said:q = raw quoted(r);
+    if (q.good) { drop add_all(@o.bytes, string_bytes(q.text)); s.to = o.bytes.count; }
+    drop new_deed(t);
+    s.atom = is ((s.kind == STEP_TIME) || (s.kind == STEP_FRAME)) : t.atom + 1i64 : t.atom;
+    drop list_push(@o.steps, s);
+    pass move(o);
+};
+async func:do_time<P: Program> = NIL(Tester->:t, P->:p, LineReader->:r) {
+    if (raw takes(r, "wait")) { int64:ms = relay amount(t, r, "how long"); relay (await pump_us(t, p, ms * 1000i64)); }
+    else if (raw takes(r, "frame")) { relay (await pump(t, p)); }
+    else if (raw takes(r, "work")) { relay (await let_work(t, p)); }
+    else if (raw takes(r, "settle")) { relay (await settle(t, p)); }
+    else if (raw takes(r, "step")) { Trace:o = relay step_here(t, r); relay (await play_step(t, p, @o, 0i64)); }
+    else if (raw takes(r, "audit")) { relay (await audit(t, p)); }
+    else if (raw takes(r, "picture")) { string:s = raw one_word(r); relay expect_picture(t, s); }
+    else { string:w = raw one_word(r); relay odd(t, `"&{w}" isn't something that one can do. What there is:&{"\n"}&{WORDS}`); }
+    if (!(raw at_stop(r))) { string:w = raw one_word(r); relay odd(t, `nobody knows what "&{w}" means at the end`); }
+    pass NIL;
+};
+// Goes through a scenario, and stops at the first line that isn't so. Its number and its words are then the last that is said
+pub async func:run_scenario<P: Program> = NIL(Tester->:t, P->:p, string:text) {
+    int64:at = 0i64;
+    int64:n = 0i64;
+    while (at < string_bytes(text).len) decreases (string_bytes(text).len - at) {
+        int64:stop = raw line_stop(string_bytes(text), at);
+        LineReader:r = LineReader{ b: raw copied(string_bytes(text)[at...stop]), at: 0i64 };
+        at = stop + 1i64;
+        n = n + 1i64;
+        // A file of Windows
+        if (r.b.count > 0i64) { if (r.b[r.b.count - 1i64] == 13u8) { drop list_truncate(@r.b, r.b.count - 1i64); } }
+        if (raw at_stop(@r)) { continue; }
+        if (r.b[r.at] == 35u8) { continue; }
+        int64:from = r.at;
+        Result<NIL>:e = await do_line(t, p, @r);
+        if (e.is_error) { drop say(t, `line &{n} of the scenario: &{raw text_of(r.b[from...r.b.count])}`); relay e; }
+    }
+    pass NIL;
+};

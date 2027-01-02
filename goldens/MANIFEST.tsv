@@ -1,0 +1,5 @@
+# path	width	height	XXH64 of the pixels	XXH64 of the fonts	compared	why
+house/drawing__fonts_of_the_test/scripts@120-dark.png	360	200	7829950dd4bba212	b46c1e95ce938a58	exact	
+house/drawing__pictures/begin@120-dark.png	360	200	a30392290f1cfa30	9a3352c529da2448	exact	
+house/drawing__pictures/one@120-dark.png	360	200	0340625c99295528	9a3352c529da2448	exact	
+house/drawing__pictures/one@180-light.png	540	300	5619c170f1e82e01	9a3352c529da2448	exact	

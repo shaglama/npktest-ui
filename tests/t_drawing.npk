@@ -1,0 +1,174 @@
+mod:t_drawing;
+
+// What draws: fonts, the GPU's side on lavapipe, and a driver that dies. Gates 3, 4, 5, 12, 18 and 25. What needs lavapipe is left out where there is none, and says so.
+use "../../npkgui/src/api/npkgui_api.npk".*;
+use "../../npkgui/src/app/gallery.npk".{new_gallery};
+use "../src/api/npktest_ui_api.npk".*;
+use "../src/fuzz_replay/faults.npk".{hurt_process};
+use "../src/harness/backends.npk".{end_drawing};
+use "./room.npk".*;
+use "./t_gallery.npk".{Shown};
+use "./told.npk".*;
+
+pub fixed string:DRAWING_TESTS = "drawing: pictures\ndrawing: fonts of the test\ndrawing: both\ndrawing: both in 4K\ndrawing: the driver is killed\ndrawing: the driver is stopped\ndrawing: the driver dies somewhere";
+// Golden pictures of this suite itself
+async func:pictures = NIL(Tester->:t) {
+    t.config.width = 360i64; t.config.height = 200i64;
+    Room:r = raw room(COUNTER);
+    drop begin(t, @r);
+    relay (await settle(t, @r));
+    relay expect_picture(t, "begin");
+    relay click(t, @r, raw by_role(Role.Button, "One more"));
+    relay (await settle(t, @r));
+    relay expect_picture(t, "one");
+    drop set_scale(t, @r, 180i64);
+    drop set_theme(t, @r, ThemeKind.Light);
+    relay (await settle(t, @r));
+    relay expect_picture(t, "one");
+    Result<NIL>:odd = expect_picture(t, "../one");
+    if (odd.is_error) { relay expect(t, odd.err == ETuiPath, "a name with / in it is refused"); }
+    relay was_blamed(t, odd.is_error, "has to be letters");
+    Result<NIL>:why = expect_picture_near(t, "one", "so");
+    if (why.is_error) { relay expect(t, why.err == ETuiWaiver, "near needs a reason"); }
+    relay was_blamed(t, why.is_error, "has to be said");
+    drop r.ends();
+    pass NIL;
+};
+// Scripts that the toolkit has no fonts for, with the small ones of the tests
+async func:test_fonts = NIL(Tester->:t) {
+    t.config.width = 360i64; t.config.height = 200i64;
+    uint64:before = raw fonts_hash(t);
+    relay add_fonts(t, "assets/fonts");
+    relay expect(t, (raw fonts_hash(t)) != before, "the sum of the fonts is another one");
+    Room:r = raw room(BUSY);
+    drop begin(t, @r);
+    relay click(t, @r, raw the_only(Role.TextBox));
+    drop type_in(t, @r, "漢字 العربية עברית 한국어 👍🏽");
+    relay (await pump_us(t, @r, 100000i64));
+    relay expect_picture(t, "scripts");
+    Result<NIL>:e = add_fonts(t, "tests/assets/wrong-fonts");
+    if (e.is_error) { relay expect(t, e.err == ETuiFontSetMismatch, "another font than the one of the list is refused"); }
+    relay was_blamed(t, e.is_error, "isn't the font that the list says");
+    drop r.ends();
+    pass NIL;
+};
+async func:both = NIL(Tester->:t) {
+    t.config.backend = Backend.Both;
+    t.config.width = 1000i64; t.config.height = 700i64;
+    int64:i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) {
+        Shown:s = Shown{ g: raw new_gallery() };
+        s.g.page = i;
+        t.config.theme = is (i % 3i64 == 0i64) : ThemeKind.Dark : (is (i % 3i64 == 1i64) : ThemeKind.Light : ThemeKind.Contrast);
+        t.config.scale_120 = is (i % 2i64 == 0i64) : 120i64 : 150i64;
+        drop begin(t, @s);
+        relay (await settle(t, @s));
+        drop s.ends();
+        i = i + 1i64;
+    }
+    relay expect(t, t.warned.count == 0i64, "the GPU has drawn all of them");
+    pass NIL;
+};
+async func:both_large = NIL(Tester->:t) {
+    t.config.backend = Backend.Both;
+    t.config.width = 3840i64; t.config.height = 2160i64;
+    t.config.rules = false;
+    Shown:s = Shown{ g: raw new_gallery() };
+    drop begin(t, @s);
+    relay (await settle(t, @s));
+    relay expect(t, (t.wide == 3840i64) && (t.high == 2160i64), `&{t.wide} x &{t.high}`);
+    drop s.ends();
+    pass NIL;
+};
+// Drags the slider, and at a moment the driver is gone: 0 before the pointer moves, 1 before the frame, 2 behind it. What is drawn then is the same as without any GPU. `into` has the sums of all frames
+async func:drag_through = NIL(Tester->:t, int64:how, int64:moment, List<uint64>->:into) {
+    Room:r = raw room(GRID);
+    drop begin(t, @r);
+    relay (await pump(t, @r));
+    int64:n = raw node_of_key(@t.ui, relay find_key(t, raw by_role(Role.Slider, "Size")));
+    Spot:s = raw middle_of(t, n);
+    drop press_at(t, @r, s, BUTTON_LEFT);
+    int64:i = 0i64;
+    while (i < 12i64) decreases (12i64 - i) {
+        bool:now = (how != 0i64) && (i == 5i64);
+        if (now && (moment == 0i64)) { relay expect(t, raw inject_fault(t, how), "the driver is there to be hurt"); }
+        drop move_to(t, @r, Spot{ x: s.x + (i * 256i64), y: s.y });
+        if (now && (moment == 1i64)) { relay expect(t, raw inject_fault(t, how), "the driver is there to be hurt"); }
+        relay (await pump(t, @r));
+        if (now && (moment == 2i64)) { relay expect(t, raw inject_fault(t, how), "the driver is there to be hurt"); }
+        drop list_push(into, t.hash);
+        i = i + 1i64;
+    }
+    drop let_go(t, @r, BUTTON_LEFT);
+    relay (await pump(t, @r));
+    drop list_push(into, (r.value =>! uint64));
+    drop list_push(into, t.hash);
+    drop r.ends();
+    pass NIL;
+};
+async func:driver_lost = NIL(Tester->:t, int64:how) {
+    t.config.rules = false;
+    List<uint64>:plain = raw list_init::<uint64>(16i64);
+    relay (await drag_through(t, 0i64, 0i64, @plain));
+    int64:moment = 0i64;
+    while (moment < 3i64) decreases (3i64 - moment) {
+        StageConfig:c = raw stage_config(640i64, 480i64);
+        c.backend = Backend.Lavapipe;
+        c.rules = false;
+        // It doesn't answer any more, and nobody wants to wait for that as long as for a busy machine
+        if (how == DRIVER_STOPPED) { c.patience = 2i64; }
+        Stage:g = raw new_stage(c);
+        Tester->:u = raw on_stage(@g);
+        List<uint64>:all = raw list_init::<uint64>(16i64);
+        Result<NIL>:e = await drag_through(u, how, moment, @all);
+        if (e.is_error) { string:said = raw text_of(u.said[0i64...u.said.count]); if (e.err == ETuiSkipped) { drop blame(t, "skipped", said); fail ETuiSkipped; } relay expect(t, false, `moment &{moment}: &{said}`); }
+        int64:i = is (moment == 2i64) : 6i64 : 5i64;
+        while (i < plain.count) decreases (plain.count - i) { relay expect(t, all[i] == plain[i], `moment &{moment}: frame &{i} isn't what the processor draws`); i = i + 1i64; }
+        relay (await end_drawing(u));
+        moment = moment + 1i64;
+    }
+    pass NIL;
+};
+fixed Duration:SOON = Duration{ ns: 8000000000i64 };
+thread async func:kill_later = NIL(int64:process, int64:ns) joins SOON { int64[2]:at = [0i64, ns]; discard(sys(35i64, at[0i64...2i64].ptr, 0i64) ?| 0i64); discard(raw hurt_process(process, DRIVER_KILLED)); pass NIL; };
+// At no moment that somebody has chosen: while a frame is on its way, most of the time
+async func:dies_somewhere = NIL(Tester->:t, int64:ns) {
+    Room:r = raw room(GRID);
+    drop begin(t, @r);
+    relay (await pump(t, @r));
+    int64:n = raw node_of_key(@t.ui, relay find_key(t, raw by_role(Role.Slider, "Size")));
+    Spot:s = raw middle_of(t, n);
+    drop press_at(t, @r, s, BUTTON_LEFT);
+    drop kill_later(raw driver_process(t), ns);
+    int64:i = 0i64;
+    while (i < 30i64) decreases (30i64 - i) { drop move_to(t, @r, Spot{ x: s.x + (i * 128i64), y: s.y }); relay (await pump(t, @r)); i = i + 1i64; }
+    drop let_go(t, @r, BUTTON_LEFT);
+    relay expect(t, r.value > 50i64, `the slider is at &{r.value}`);
+    drop r.ends();
+    pass NIL;
+};
+async func:dies = NIL(Tester->:t) {
+    int64:k = 0i64;
+    while (k < 8i64) decreases (8i64 - k) {
+        StageConfig:c = raw stage_config(640i64, 480i64);
+        c.backend = Backend.Lavapipe;
+        c.rules = false;
+        Stage:g = raw new_stage(c);
+        Tester->:u = raw on_stage(@g);
+        Result<NIL>:e = await dies_somewhere(u, 300000i64 + (k * 1700000i64));
+        if (e.is_error) { string:said = raw text_of(u.said[0i64...u.said.count]); if (e.err == ETuiSkipped) { drop blame(t, "skipped", said); fail ETuiSkipped; } relay expect(t, false, `after &{300i64 + (k * 1700i64)} us: &{said}`); }
+        relay (await end_drawing(u));
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+pub async func:run_drawing = NIL(Tester->:t, string:test) {
+    if (raw is_test(test, "drawing: pictures")) { relay (await pictures(t)); }
+    else if (raw is_test(test, "drawing: fonts of the test")) { relay (await test_fonts(t)); }
+    else if (raw is_test(test, "drawing: both")) { relay (await both(t)); }
+    else if (raw is_test(test, "drawing: both in 4K")) { relay (await both_large(t)); }
+    else if (raw is_test(test, "drawing: the driver is killed")) { relay (await driver_lost(t, DRIVER_KILLED)); }
+    else if (raw is_test(test, "drawing: the driver is stopped")) { relay (await driver_lost(t, DRIVER_STOPPED)); }
+    else if (raw is_test(test, "drawing: the driver dies somewhere")) { relay (await dies(t)); }
+    pass NIL;
+};

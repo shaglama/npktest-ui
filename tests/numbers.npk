@@ -1,0 +1,172 @@
+mod:numbers;
+
+// The parts of npktest-ui that need no window, for the drivers in Python. What n[0] says:
+//   1  the distance of pairs of colours: six bytes each, red first. Four bytes for each
+//   2  the contrast of pairs of colours: six bytes each. Four bytes for each
+//   3  pairs of targets: eight numbers each. A byte for each: 1 far enough from each other, 2 the first one is large enough
+//   4  two pictures of n[1] x n[2], compared as profile n[3] n[4] times: the same, wrong, crowd and, for more than once, nanoseconds of the fastest; then a mark for each pixel and ten numbers
+//   5  n[2] numbers from the seed n[1]
+//   6  an .npkreplay: its fault, its steps, its frames, and the bytes of its pictures; then what was wrong with the window
+//   7  a folder and a name with a 0 between, and then contents: n[1] is 1 to read, 2 to write, 3 to remove, 4 to ask whether it is there, 5 to list, 6 to move to the name that the contents are
+//   8  two pictures, of n[1] x n[2] and of n[3] x n[4], next to each other and compared as profile n[5]: the same, and the size of the third one, which follows
+//   9  how many changed pixels are enough for a focus ring: four numbers each. A byte for each: 1 for one around a control, 2 for one just inside
+//  10  a name, a 0 and a pattern: 1 when the name is like it
+//  11  a picture of n[1] x n[2] as PNG
+//  12  the pixels of a file with a picture: its width and height follow the 1
+//  13  a colour over another one: seven bytes each, the last is how much of it covers. Three bytes for each
+use "../../npkgui/src/system/os_files.npk".{WholeFile, Folder, FileKind};
+use "../src/a11y_audit/contrast.npk".{ratio_of, laid_over};
+use "../src/a11y_audit/targets.npk".*;
+use "../src/contracts/test_types.npk".{Profile, Tolerance};
+use "../src/fuzz_replay/random.npk".{Random, random, next_random};
+use "../src/fuzz_replay/replay_format.npk".{Replay, ReplayFault, read_replay};
+use "../src/perceptual/frame_diff.npk".*;
+use "../src/perceptual/heat_picture.npk".{Comparison, compare_all};
+use "../src/store/confined.npk".*;
+use "../src/store/picture_files.npk".{PictureBytes, PlainPicture, picture_from, png_of};
+use "../src/store/words.npk".*;
+use "./batch.npk".*;
+
+func:put = NIL(List<uint8>->:o, int64:v, int64:bytes) never fails { drop put_number(o, v =>! uint64, bytes); pass NIL; };
+func:at64 = int64(fixed uint8[]:b, int64:i) never fails { pass (raw number_at(b, 8i64 * i, 8i64)) =>! int64; };
+func:colour_at = uint32(fixed uint8[]:b, int64:i) never fails { pass ((b[i] => uint32) << 16u32) | ((b[i + 1i64] => uint32) << 8u32) | (b[i + 2i64] => uint32); };
+func:profile_of = Profile(int64:n) never fails { pass is (n == 0i64) : Profile.Exact : (is (n == 1i64) : Profile.Tolerant : Profile.CrossBackend); };
+func:text_until_0 = int64(fixed uint8[]:b, int64:from) never fails { int64:i = from; while (i < b.len) decreases (b.len - i) { if (b[i] == 0u8) { pass i; } i = i + 1i64; } pass b.len; };
+
+func:distances = NIL(List<uint8>->:o, fixed uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i + 6i64 <= b.len) decreases (b.len - i) { drop put(o, raw yiq_perceptual_delta_scaled(b[i], b[i + 1i64], b[i + 2i64], b[i + 3i64], b[i + 4i64], b[i + 5i64]), 4i64); i = i + 6i64; }
+    pass NIL;
+};
+func:contrasts = NIL(List<uint8>->:o, fixed uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i + 6i64 <= b.len) decreases (b.len - i) { drop put(o, raw ratio_of(raw colour_at(b, i), raw colour_at(b, i + 3i64)), 4i64); i = i + 6i64; }
+    pass NIL;
+};
+func:covers = NIL(List<uint8>->:o, fixed uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i + 7i64 <= b.len) decreases (b.len - i) { drop put(o, (raw laid_over(raw colour_at(b, i), raw colour_at(b, i + 3i64), b[i + 6i64] => int64)) => int64, 3i64); i = i + 7i64; }
+    pass NIL;
+};
+func:area_at = HitArea(fixed uint8[]:b, int64:i) never fails { pass HitArea{ x: raw at64(b, i), y: raw at64(b, i + 1i64), w: raw at64(b, i + 2i64), h: raw at64(b, i + 3i64) }; };
+func:targets = NIL(List<uint8>->:o, fixed uint8[]:b) never fails {
+    int64:i = 0i64;
+    while ((i + 8i64) * 8i64 <= b.len) decreases (b.len - i) {
+        HitArea:own = raw area_at(b, i);
+        HitArea:other = raw area_at(b, i + 4i64);
+        int64:far = is (raw keeps_distance(own, other)) : 1i64 : 0i64;
+        int64:large = is (raw is_large_enough(own, LEAST_TARGET)) : 2i64 : 0i64;
+        drop put(o, far + large, 1i64);
+        i = i + 8i64;
+    }
+    pass NIL;
+};
+func:rings = NIL(List<uint8>->:o, fixed uint8[]:b) never fails {
+    int64:i = 0i64;
+    while ((i + 4i64) * 8i64 <= b.len) decreases (b.len - i) {
+        int64:around = is (raw is_ring_enough(raw at64(b, i), raw at64(b, i + 1i64), raw at64(b, i + 2i64), raw at64(b, i + 3i64))) : 1i64 : 0i64;
+        int64:inside = is (raw is_flush_ring(raw at64(b, i), raw at64(b, i + 1i64), raw at64(b, i + 2i64), raw at64(b, i + 3i64))) : 2i64 : 0i64;
+        drop put(o, around + inside, 1i64);
+        i = i + 4i64;
+    }
+    pass NIL;
+};
+func:compare = NIL(Answers->:out, Case->:c, fixed uint8[]:b) never fails {
+    int64:w = c.n[1i64];
+    int64:h = c.n[2i64];
+    int64:half = b.len / 2i64;
+    Tolerance:t = raw tolerance_of(raw profile_of(c.n[3i64]));
+    buffer:marks = buffer_new(w * h);
+    DiffVerdict:v = raw no_verdict();
+    int64:least = 1000000000000i64;
+    int64:turn = 0i64;
+    while (turn < c.n[4i64]) decreases (c.n[4i64] - turn) {
+        buffer:fresh = buffer_new(w * h);
+        marks = move(fresh);
+        int64:began = mono_now();
+        v = raw diff_marked(b[0i64...half], b[half...b.len], w, h, t, marks[0i64...marks.len]);
+        int64:took = mono_now() - began;
+        if (took < least) { least = took; }
+        turn = turn + 1i64;
+    }
+    List<uint8>:o = raw copied(marks[0i64...marks.len]);
+    int64[10]:all = [v.tiles, v.changed, v.different, v.smooth, v.wrong, v.most_delta, v.worst_x, v.worst_y, v.least_ssim_1000, v.worst_mean_64];
+    int64:i = 0i64;
+    while (i < 10i64) decreases (10i64 - i) { drop put(@o, all[i], 8i64); i = i + 1i64; }
+    drop answer(out, is (v.same) : 1i64 : 0i64, v.wrong, v.crowd, is (c.n[4i64] > 1i64) : least : 0i64, o[0i64...o.count]);
+    pass NIL;
+};
+func:picture = NIL(Answers->:out, PlainPicture->:p, int64:first) never fails { drop answer(out, first, p.width, p.height, is (p.good) : 1i64 : 0i64, p.pixels[0i64...p.pixels.len]); pass NIL; };
+func:use_store = NIL(Answers->:out, int64:what, fixed uint8[]:b) never fails {
+    int64:k = raw text_until_0(b, 0i64);
+    int64:stop = raw text_until_0(b, k + 1i64);
+    string:root = raw owned(b[0i64...k]);
+    string:name = raw owned(b[(k + 1i64)...stop]);
+    fixed uint8[]:rest = b[(is (stop < b.len) : stop + 1i64 : b.len)...b.len];
+    List<uint8>:o = raw list_init::<uint8>(64i64);
+    bool:good = false;
+    if (what == 1i64) { WholeFile:f = raw read_inside(root, name, 1000000i64); good = f.good; if (good) { o = raw copied(f.bytes[0i64...f.bytes.len]); } }
+    if (what == 2i64) { good = raw write_inside(root, name, rest); }
+    if (what == 3i64) { good = raw remove_inside(root, name); }
+    if (what == 4i64) { good = raw is_there(root, name); }
+    if (what == 5i64) {
+        Folder:f = raw list_inside(root, name, 1000i64);
+        good = f.good;
+        int64:i = 0i64;
+        while (i < f.entries.count) decreases (f.entries.count - i) {
+            string:l = `&{is (f.entries[i].kind == FileKind.Plain) : "file" : (is (f.entries[i].kind == FileKind.Folder) : "folder" : "other")} &{raw owned(f.text[f.entries[i].from...f.entries[i].to])}&{"\n"}`;
+            fixed uint8[]:p = string_bytes(l);
+            int64:j = 0i64;
+            while (j < p.len) decreases (p.len - j) { drop list_push(@o, p[j]); j = j + 1i64; }
+            i = i + 1i64;
+        }
+    }
+    if (what == 6i64) { string:to = raw owned(rest); good = raw move_inside(root, name, to); }
+    drop answer(out, is (good) : 1i64 : 0i64, 0i64, 0i64, 0i64, o[0i64...o.count]);
+    pass NIL;
+};
+func:main = int32(cstring[]:argv) {
+    WholeFile:file = raw load_cases(argv);
+    if (!file.good) { exit 2i32; }
+    fixed uint8[]:all = file.bytes[0i64...file.bytes.len];
+    Answers:out = raw no_answers();
+    int64:at = 0i64;
+    while (at < all.len) decreases (all.len - at) {
+        Case:c = raw case_at(all, at);
+        at = c.to;
+        fixed uint8[]:b = all[c.from...c.to];
+        List<uint8>:o = raw list_init::<uint8>(64i64);
+        int64:what = c.n[0i64];
+        if (what == 1i64) { drop distances(@o, b); }
+        if (what == 2i64) { drop contrasts(@o, b); }
+        if (what == 3i64) { drop targets(@o, b); }
+        if (what == 5i64) { Random:r = raw random(c.n[1i64] =>! uint64); int64:i = 0i64; while (i < c.n[2i64]) decreases (c.n[2i64] - i) { drop put_number(@o, raw next_random(@r), 8i64); i = i + 1i64; } }
+        if (what == 9i64) { drop rings(@o, b); }
+        if (what == 13i64) { drop covers(@o, b); }
+        if (what == 4i64) { drop compare(@out, @c, b); continue; }
+        if (what == 6i64) {
+            Replay:r = raw read_replay(b);
+            drop answer(@out, r.fault =>! int32 => int64, r.trace.steps.count, r.trace.frames.count, r.picture_bytes.count, r.said[0i64...r.said.count]);
+            continue;
+        }
+        if (what == 7i64) { drop use_store(@out, c.n[1i64], b); continue; }
+        if (what == 8i64) {
+            int64:half = 4i64 * c.n[1i64] * c.n[2i64];
+            Comparison:p = raw compare_all(b[0i64...half], c.n[1i64], c.n[2i64], b[half...b.len], c.n[3i64], c.n[4i64], raw tolerance_of(raw profile_of(c.n[5i64])));
+            drop picture(@out, @p.heat, is (p.verdict.same) : 1i64 : 0i64);
+            continue;
+        }
+        if (what == 10i64) { int64:k = raw text_until_0(b, 0i64); drop answer(@out, is (raw is_like(b[0i64...k], b[(k + 1i64)...b.len])) : 1i64 : 0i64, 0i64, 0i64, 0i64, o[0i64...0i64]); continue; }
+        if (what == 11i64) { PictureBytes:p = raw png_of(b, c.n[1i64], c.n[2i64]); drop answer(@out, is (p.good) : 1i64 : 0i64, 0i64, 0i64, 0i64, p.bytes[0i64...p.length]); continue; }
+        if (what == 12i64) { PlainPicture:p = raw picture_from(b); drop picture(@out, @p, is (p.good) : 1i64 : 0i64); continue; }
+        drop answer(@out, 0i64, 0i64, 0i64, 0i64, o[0i64...o.count]);
+    }
+    drop say_out(@out);
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds, IntOverflow, CastRange, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak) { exit 90i32; },
+        (*) { exit 99i32; }
+    }
+};

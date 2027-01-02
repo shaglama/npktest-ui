@@ -1,0 +1,218 @@
+mod:steps;
+
+// One step of a trace: what happens to the window, and to what the program asks of a desktop that isn't there. Whoever plays a trace again goes the same way as the test that has made it.
+use "../../../npkgui/src/app/program.npk".{Program, describe, take_events, finger_rests, finger_until};
+use "../../../npkgui/src/system/os_files.npk".{add_all};
+use "../../../npkgui/src/ui/theme.npk".{ThemeKind};
+use "../../../npkgui/src/ui/events.npk".*;
+use "../../../npkgui/src/ui/ui.npk".{Ui, MODAL};
+use "../contracts/test_types.npk".*;
+use "./tester.npk".*;
+
+// --- What the program asks for
+func:copy_of = List<uint8>(fixed uint8[]:b) never fails { List<uint8>:o = raw list_init::<uint8>(b.len + 1i64); drop add_all(@o, b); pass move(o); };
+// Copies the clipboard there and back, and notes the rest: a test asks for it. Whether there are new events for the program
+func:hear_once = bool(Tester->:t) never fails {
+    bool:more = false;
+    int64:i = 0i64;
+    while (i < t.ui.wishes.count) decreases (t.ui.wishes.count - i) {
+        UiWish:w = t.ui.wishes[i];
+        List<uint8>:b = raw copy_of(t.ui.wish_bytes[w.from...w.to]);
+        int64:from = t.heard_bytes.count;
+        drop add_all(@t.heard_bytes, b[0i64...b.count]);
+        drop list_push(@t.heard, Heard{ kind: w.kind, n: w.n, a: w.a, b: w.b, from: from, to: t.heard_bytes.count });
+        if (w.kind == WishKind.Copy) { t.clipboard = move(b); drop list_clear(@t.picture); }
+        else if (w.kind == WishKind.CopyChosen) { t.chosen = move(b); }
+        else if (w.kind == WishKind.CopyPicture) { t.picture = move(b); drop list_clear(@t.clipboard); }
+        else if (w.kind == WishKind.Title) { t.title = move(b); }
+        else if (w.kind == WishKind.Close) {
+            if (w.n != 1i64) { t.closed = true; }
+            else { UiEvent:e = raw ui_event(UiEventKind.CloseAsked); e.time_ns = t.ui.now; drop put_event(@t.queue, e, string_bytes("")); t.asked_to_close = true; more = true; }
+        }
+        else if (w.kind == WishKind.Paste) {
+            bool:as_picture = (t.picture.count > 0i64) && ((w.n == 1i64) || (t.clipboard.count == 0i64));
+            UiEvent:e = raw ui_event(is (as_picture) : UiEventKind.PastePicture : UiEventKind.Paste);
+            e.time_ns = t.ui.now;
+            List<uint8>:q = is (as_picture) : raw copy_of(t.picture[0i64...t.picture.count]) : raw copy_of(t.clipboard[0i64...t.clipboard.count]);
+            drop put_event(@t.queue, e, q[0i64...q.count]);
+            more = true;
+        }
+        else if (w.kind == WishKind.PasteChosen) { UiEvent:e = raw ui_event(UiEventKind.Paste); e.time_ns = t.ui.now; List<uint8>:q = raw copy_of(t.chosen[0i64...t.chosen.count]); drop put_event(@t.queue, e, q[0i64...q.count]); more = true; }
+        i = i + 1i64;
+    }
+    drop list_clear(@t.ui.wishes);
+    drop list_clear(@t.ui.wish_bytes);
+    pass more;
+};
+pub func:hear<P: Program> = NIL(Tester->:t, P->:p) never fails {
+    int64:turns = 16i64;
+    while (turns > 0i64) decreases turns { turns = turns - 1i64; if (!(raw hear_once(t))) { break; } drop take_events(p, @t.ui, @t.queue); if (t.asked_to_close) { t.asked_to_close = false; if (!t.ui.stays) { t.closed = true; } } }
+    pass NIL;
+};
+// Describes the window again, and says so when it never comes to rest: something in it is used whenever it is described
+pub func:view_again<P: Program> = NIL(Tester->:t, P->:p) never fails {
+    int64:n = raw describe(p, @t.ui);
+    if (t.ui.again && (n > 5i64) && (t.rule.count == 0i64)) { drop blame(t, "runaway", `the window is described &{n} times in a row, and something in it is still used each time`); }
+    drop hear(t, p);
+    t.dirty = true;
+    pass NIL;
+};
+
+// --- The steps
+func:kind_of = UiEventKind(int64:step) pure never fails {
+    pick (step) {
+        (STEP_MOVE) { pass UiEventKind.PointerMove; }, (STEP_DOWN) { pass UiEventKind.ButtonDown; }, (STEP_UP) { pass UiEventKind.ButtonUp; }, (STEP_WHEEL) { pass UiEventKind.Wheel; }, (STEP_WHEEL_END) { pass UiEventKind.WheelEnd; },
+        (STEP_KEY_DOWN) { pass UiEventKind.KeyDown; }, (STEP_KEY_UP) { pass UiEventKind.KeyUp; }, (STEP_TEXT) { pass UiEventKind.Text; }, (STEP_PREEDIT) { pass UiEventKind.Preedit; }, (STEP_FINGER_DOWN) { pass UiEventKind.FingerDown; },
+        (STEP_FINGER_MOVE) { pass UiEventKind.FingerMove; }, (STEP_FINGER_UP) { pass UiEventKind.FingerUp; }, (STEP_LEAVE) { pass UiEventKind.PointerLeave; }, (STEP_PASTE) { pass UiEventKind.Paste; }, (STEP_DRAG_OVER) { pass UiEventKind.DragOver; },
+        (STEP_DROP) { pass UiEventKind.Dropped; }, (STEP_DRAG_LEFT) { pass UiEventKind.DragLeft; }, (STEP_DEED) { pass UiEventKind.Deed; }, (STEP_ANSWER) { pass UiEventKind.Chosen; }, (STEP_CLOSE) { pass UiEventKind.CloseAsked; },
+        (*) { pass UiEventKind.None; }
+    }
+};
+func:event_of = UiEvent(Ui->:ui, UiStep->:s) never fails {
+    UiEvent:e = raw ui_event(raw kind_of(s.kind));
+    e.time_ns = ui.now;
+    e.x = is ((s.kind == STEP_WHEEL) || (s.kind == STEP_WHEEL_END)) : ui.pointer_x : s.x;
+    e.y = is ((s.kind == STEP_WHEEL) || (s.kind == STEP_WHEEL_END)) : ui.pointer_y : s.y;
+    pick (s.kind) {
+        (STEP_MOVE) { e.mods = s.c & MOD_ALL; }, (STEP_DOWN) { e.button = s.a; e.mods = s.c & MOD_ALL; }, (STEP_UP) { e.button = s.a; e.mods = s.c & MOD_ALL; },
+        (STEP_WHEEL) { e.dx = s.a; e.dy = s.b; e.fine = (s.c & 256i64) != 0i64; e.mods = s.c & MOD_ALL; },
+        (STEP_KEY_DOWN) { e.key = s.a; e.base_key = s.b; e.mods = s.c & MOD_ALL; e.repeat = (s.c & 256i64) != 0i64; },
+        (STEP_KEY_UP) { e.key = s.a; e.base_key = s.b; e.mods = s.c & MOD_ALL; },
+        (STEP_PREEDIT) { e.from = s.a; e.to = s.b; },
+        (STEP_FINGER_DOWN) { e.button = s.a; }, (STEP_FINGER_MOVE) { e.button = s.a; }, (STEP_FINGER_UP) { e.button = s.a; },
+        (STEP_DRAG_OVER) { e.from = s.a; }, (STEP_DROP) { e.from = s.a; },
+        (STEP_DEED) { e.key = s.a; e.button = s.b; e.from = s.x; e.to = s.y; e.x = 0i64; e.y = 0i64; },
+        (STEP_ANSWER) { e.button = s.a; e.from = s.b; },
+        (*) { }
+    }
+    pass e;
+};
+// Does what a step says, but for those of time
+pub func:perform<P: Program> = NIL(Tester->:t, P->:p, UiStep:s, fixed uint8[]:text) never fails {
+    int64:before = t.ui.focus;
+    drop perform_it(t, p, s, text);
+    drop count_dialogs(t, before);
+    pass NIL;
+};
+func:perform_it<P: Program> = NIL(Tester->:t, P->:p, UiStep:s, fixed uint8[]:text) never fails {
+    pick (s.kind) {
+        (STEP_CLIPBOARD) { drop list_clear(@t.clipboard); drop list_clear(@t.picture); drop add_all(@t.clipboard, text); pass NIL; },
+        (STEP_RESIZE) { t.ui.width = s.a << 6i64; t.ui.height = s.b << 6i64; drop view_again(t, p); pass NIL; },
+        (STEP_SCALE) { t.ui.scale_120 = s.a; drop view_again(t, p); pass NIL; },
+        (STEP_THEME) { t.ui.theme = raw theme_for(is (s.a == 1i64) : ThemeKind.Light : (is (s.a == 2i64) : ThemeKind.Contrast : ThemeKind.Dark), t.config.still); drop view_again(t, p); pass NIL; },
+        (*) { }
+    }
+    UiEvent:e = raw event_of(@t.ui, @s);
+    if (s.kind == STEP_FOCUS) { e = raw ui_event(is (s.a == 1i64) : UiEventKind.FocusIn : UiEventKind.FocusOut); e.time_ns = t.ui.now; t.ui.states = is (s.a == 1i64) : t.ui.states | WINDOW_ACTIVE : t.ui.states & ~WINDOW_ACTIVE; }
+    drop put_event(@t.queue, e, text);
+    drop take_events(p, @t.ui, @t.queue);
+    if (t.ui.again && (t.rule.count == 0i64)) { drop blame(t, "runaway", "something in the window is used whenever it is described"); }
+    drop hear(t, p);
+    if ((s.kind == STEP_CLOSE) && !t.ui.stays) { t.closed = true; }
+    t.dirty = true;
+    pass NIL;
+};
+// Who had the focus before a dialog came up: closing it has to give it back
+func:count_dialogs = NIL(Tester->:t, int64:before) never fails {
+    int64:n = 0i64;
+    int64:i = 1i64;
+    while (i < t.ui.layers.count) decreases (t.ui.layers.count - i) { if ((t.ui.nodes[t.ui.layers[i].node].flags & MODAL) != 0i64) { n = n + 1i64; } i = i + 1i64; }
+    if (n < t.openers.count) { drop list_truncate(@t.openers, n); }
+    while (t.openers.count < n) decreases (n - t.openers.count) { drop list_push(@t.openers, before); }
+    pass NIL;
+};
+// The time up to now goes into the trace before what happens now. `before_frame`: a frame that is due just now comes after it. That frame is a step of no time then, once it is drawn
+pub func:trace_time = NIL(Tester->:t, bool:before_frame) never fails {
+    if (t.quiet) { pass NIL; }
+    if (t.now_us == t.traced_us) { if (before_frame || !t.early || (t.drawn_us < t.now_us)) { pass NIL; } }
+    t.early = before_frame;
+    UiStep:s = raw plain_step(STEP_TIME);
+    s.at_us = t.traced_us;
+    s.a = t.now_us - t.traced_us;
+    s.b = is (before_frame) : 1i64 : 0i64;
+    t.atom = t.atom + 1i64;
+    s.atom = t.atom;
+    drop list_push(@t.trace.steps, s);
+    t.traced_us = t.now_us;
+    pass NIL;
+};
+pub func:trace_step = NIL(Tester->:t, UiStep:s, fixed uint8[]:text) never fails {
+    if (t.quiet) { pass NIL; }
+    UiStep:own = s;
+    own.at_us = t.now_us;
+    own.atom = t.atom;
+    own.from = t.trace.bytes.count;
+    drop add_all(@t.trace.bytes, text);
+    own.to = t.trace.bytes.count;
+    drop list_push(@t.trace.steps, own);
+    pass NIL;
+};
+// What is down from here on, and what isn't any more. As long as anything is, all steps belong together
+func:count_held = NIL(Tester->:t, UiStep->:s, int64:text) never fails {
+    pick (s.kind) {
+        (STEP_DOWN) { t.held = t.held + 1i64; }, (STEP_KEY_DOWN) { if ((s.c & 256i64) == 0i64) { t.held = t.held + 1i64; } }, (STEP_FINGER_DOWN) { t.held = t.held + 1i64; },
+        (STEP_UP) { t.held = t.held - 1i64; }, (STEP_KEY_UP) { t.held = t.held - 1i64; }, (STEP_FINGER_UP) { t.held = t.held - 1i64; },
+        (STEP_PREEDIT) { t.held = is (text > 0i64) : t.held | 1048576i64 : t.held & ~1048576i64; },
+        (STEP_TEXT) { t.held = t.held & ~1048576i64; },
+        (*) { }
+    }
+    if (t.held < 0i64) { t.held = 0i64; }
+    pass NIL;
+};
+// A new thing that somebody does begins here, unless something is still held down
+pub func:new_deed = NIL(Tester->:t) never fails { if (t.held == 0i64) { t.atom = t.atom + 1i64; } pass NIL; };
+// Notes a step and does it
+pub func:hand<P: Program> = NIL(Tester->:t, P->:p, UiStep:s, fixed uint8[]:text) never fails {
+    int64:before = t.trace.steps.count;
+    drop trace_time(t, false);
+    if (t.trace.steps.count != before) { drop new_deed(t); }
+    UiStep:own = s;
+    if ((s.kind == STEP_MOVE) || (s.kind == STEP_DOWN) || (s.kind == STEP_UP) || (s.kind == STEP_WHEEL)) { own.c = s.c | t.mods; }
+    drop trace_step(t, own, text);
+    drop count_held(t, @own, text.len);
+    drop perform(t, p, own, text);
+    pass NIL;
+};
+// The same at a time that is still to come: after what time itself does then, and before the frame of that moment
+pub func:hand_later = bool(Tester->:t, int64:at_us, UiStep:s, fixed uint8[]:text) never fails {
+    if (at_us < t.now_us) { pass false; }
+    Later:l = Later{ step: s, done: false };
+    l.step.at_us = at_us;
+    l.step.from = t.later_bytes.count;
+    drop add_all(@t.later_bytes, text);
+    l.step.to = t.later_bytes.count;
+    drop list_push(@t.later, l);
+    pass true;
+};
+// Which one of them is next: the earliest, and of those of one time the one that was said first. -1 when there is none
+pub func:next_later = int64(Tester->:t) never fails {
+    int64:best = -1i64;
+    int64:i = 0i64;
+    while (i < t.later.count) decreases (t.later.count - i) {
+        if (!t.later[i].done) { if (best < 0i64) { best = i; } else if (t.later[i].step.at_us < t.later[best].step.at_us) { best = i; } }
+        i = i + 1i64;
+    }
+    pass best;
+};
+pub func:hand_next<P: Program> = NIL(Tester->:t, P->:p) never fails {
+    int64:i = raw next_later(t);
+    if (i < 0i64) { pass NIL; }
+    UiStep:s = t.later[i].step;
+    t.later[i].done = true;
+    drop trace_time(t, true);
+    List<uint8>:text = raw copy_of(t.later_bytes[s.from...s.to]);
+    drop new_deed(t);
+    drop hand(t, p, s, text[0i64...text.count]);
+    pass NIL;
+};
+// The program shows its window. Nothing has been drawn yet, and no time has passed
+pub func:begin<P: Program> = NIL(Tester->:t, P->:p) never fails {
+    drop start_again(t);
+    drop view_again(t, p);
+    pass NIL;
+};
+// Another one of its windows from now on, as it is: see NewWindow
+pub func:show_window<P: Program> = NIL(Tester->:t, P->:p, int64:number) never fails { t.ui.window = number; drop view_again(t, p); pass NIL; };
+// What a finger comes to that only rests somewhere
+pub func:let_rest<P: Program> = NIL(Tester->:t, P->:p) never fails { if ((raw finger_rests(p, @t.ui, t.ui.now)) > 0i64) { drop hear(t, p); t.dirty = true; } pass NIL; };
+pub func:rests_until_us = int64(Tester->:t) never fails { int64:n = raw finger_until(@t.ui); pass is (n < 0i64) : -1i64 : (n - CLOCK_BEGINS + 999i64) / 1000i64; };

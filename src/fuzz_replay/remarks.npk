@@ -1,0 +1,61 @@
+mod:remarks;
+
+// A trace for who reads it: each deed has a remark before it that says what it was about.
+use "../../../npkgui/src/app/program.npk".{Program};
+use "../../../npkgui/src/system/os_files.npk".{add_all};
+use "../../../npkgui/src/ui/events.npk".*;
+use "../../../npkgui/src/ui/ui.npk".{Ui, UiNode, node_of_key, CLICKS, DRAGS, FOCUSES};
+use "../contracts/test_types.npk".*;
+use "../harness/play.npk".{play_step};
+use "../harness/tester.npk".*;
+use "../store/words.npk".{owned};
+use "./step_words.npk".{put_step};
+
+fixed int64[17]:KEY_NUMBERS = [KEY_BACKSPACE, KEY_TAB, KEY_ENTER, KEY_ESCAPE, KEY_HOME, KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_END, KEY_INSERT, KEY_MENU, KEY_DELETE, KEY_SPACE, KEY_F1];
+fixed string[17]:KEY_WORDS = ["Backspace", "Tab", "Enter", "Escape", "Home", "Left", "Up", "Right", "Down", "PageUp", "PageDown", "End", "Insert", "Menu", "Delete", "Space", "F1"];
+func:held_word = string(UiStep->:s) never fails { pass `&{is ((s.c & MOD_CTRL) != 0i64) : "Ctrl+" : ""}&{is ((s.c & MOD_ALT) != 0i64) : "Alt+" : ""}&{is ((s.c & MOD_SHIFT) != 0i64) : "Shift+" : ""}&{is ((s.c & MOD_SUPER) != 0i64) : "Super+" : ""}`; };
+func:key_word = string(UiStep->:s) never fails {
+    string:o = raw held_word(s);
+    int64:i = 0i64;
+    while (i < 17i64) decreases (17i64 - i) { if (KEY_NUMBERS[i] == s.a) { pass string_concat(o, KEY_WORDS[i]); } i = i + 1i64; }
+    if ((s.a > 32i64) && (s.a < 127i64)) { buffer:c = buffer_new(1i64); c[0i64] = s.a =>! uint8; string:w = raw owned(c[0i64...1i64]); pass string_concat(o, w); }
+    pass string_concat(o, `key &{s.a}`);
+};
+// What was under the pointer: the first thing from the front that somebody can use, or else the first with a name
+func:what_was_hit = string(Tester->:t) never fails {
+    int64:named = -1i64;
+    int64:i = 0i64;
+    while (i < t.ui.under.count) decreases (t.ui.under.count - i) {
+        int64:n = raw node_of_key(@t.ui, t.ui.under[i]);
+        i = i + 1i64;
+        if (n < 0i64) { continue; }
+        if ((t.ui.nodes[n].flags & (CLICKS | DRAGS | FOCUSES)) != 0i64) { pass (raw called(t, n)); }
+        if ((named < 0i64) && (t.ui.nodes[n].name_to > t.ui.nodes[n].name_from)) { named = n; }
+    }
+    pass is (named >= 0i64) : raw called(t, named) : "nothing";
+};
+func:remark = string(Tester->:t, UiStep->:s) never fails {
+    pick (s.kind) {
+        (STEP_DOWN) { string:w = raw what_was_hit(t); pass `# &{raw held_word(s)}&{is (s.a == BUTTON_LEFT) : "click on" : (is (s.a == BUTTON_RIGHT) : "right click on" : "middle click on")} &{w}`; },
+        (STEP_FINGER_DOWN) { string:w = raw what_was_hit(t); pass `# a finger on &{w}`; },
+        (STEP_KEY_DOWN) { string:w = raw key_word(s); string:f = raw called_key(t, t.ui.focus); pass `# &{w}, with the focus in &{f}`; },
+        (STEP_TIME) { pass `# &{s.a / 1000i64} ms`; },
+        (*) { pass ""; }
+    }
+};
+// Plays a trace, and writes it down with a remark before each deed that says what it was about. The window is then as the trace leaves it
+pub async func:trace_as_text<P: Program> = List<uint8>(Tester->:t, P->:p, Trace->:r) {
+    List<uint8>:o = raw list_init::<uint8>(256i64);
+    int64:i = 0i64;
+    while (i < r.steps.count) decreases (r.steps.count - i) {
+        UiStep:s = r.steps[i];
+        string:before = is (s.kind == STEP_KEY_DOWN) : raw remark(t, @s) : "";
+        // What goes wrong is why there is a trace, and it ends there
+        Result<NIL>:e = await play_step(t, p, r, i);
+        string:line = is (s.kind == STEP_KEY_DOWN) : move(before) : raw remark(t, @s);
+        if (string_bytes(line).len > 0i64) { drop add_all(@o, string_bytes(line)); drop list_push(@o, 10u8); }
+        drop put_step(@o, r, i);
+        i = i + 1i64;
+    }
+    pass move(o);
+};

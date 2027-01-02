@@ -1,0 +1,22 @@
+mod:test_errors;
+
+// Why a test has failed. What exactly was wrong is said in words, and is in `said` of the Tester.
+pub error:ETuiExpected;             // something isn't as the test says it should be
+pub error:ETuiNotFound;             // nothing in the window is what a locator describes
+pub error:ETuiAmbiguous;            // more than one thing is
+pub error:ETuiCovered;              // it is there, and a pointer can't get at it
+pub error:ETuiClockRange;           // time goes forward only, and no farther than the test allows
+pub error:ETuiSettleTimeout;        // something still moves, or is still to come
+pub error:ETuiTaskRunaway;          // a view that uses something whenever it is described
+pub error:ETuiViolation;            // a rule of accessibility is broken
+pub error:ETuiWaiver;               // an exception without a reason
+pub error:ETuiGoldenMismatch;
+pub error:ETuiGoldenMissing;
+pub error:ETuiPath;                 // a name of a file that leads somewhere else
+pub error:ETuiFontSetMismatch;      // a font isn't the one that the list says
+pub error:ETuiScenario;             // a line of a scenario that nobody understands
+pub error:ETuiRenderer;             // nothing was drawn
+pub error:ETuiReplayDamaged;
+pub error:ETuiReplayVersion;
+pub error:ETuiReplayDiverged;       // a trace gives other pictures than when it was made
+pub error:ETuiSkipped;              // this machine hasn't what the test needs

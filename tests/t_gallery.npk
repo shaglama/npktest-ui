@@ -1,0 +1,56 @@
+mod:t_gallery;
+
+// The gallery of npkgui, which has one of everything: every page in every theme keeps the rules, and random deeds find nothing wrong.
+use "../../npkgui/src/api/npkgui_api.npk".*;
+use "../../npkgui/src/app/gallery.npk".{Gallery, new_gallery};
+use "../src/api/npktest_ui_api.npk".*;
+
+pub fixed string:GALLERY_TESTS = "gallery: rules in dark\ngallery: rules in light\ngallery: rules in contrast\ngallery: random deeds 1\ngallery: random deeds 2\ngallery: random deeds 3\ngallery: random deeds 4";
+pub struct:Shown = { Gallery:g; };
+impl:Shown:Program = {
+    func:view = NIL(Shown->:self, Ui->:ui) never fails { drop self.g.view(ui); pass NIL; };
+    func:workers = WorkerEnds(Shown->:self) never fails { pass (raw self.g.workers()); };
+    func:files = NIL(Shown->:self, List<WaitFile>->:out) never fails { drop self.g.files(out); pass NIL; };
+    func:tend = bool(Shown->:self, int64:until) never fails { pass (raw self.g.tend(until)); };
+    func:ends = NIL(Shown->:self) never fails { drop self.g.ends(); pass NIL; };
+};
+impl:Shown:Model = {
+    func:start_over = NIL(Shown->:self) never fails { drop self.g.ends(); Gallery:n = raw new_gallery(); self.g = move(n); pass NIL; };
+};
+fixed int64:PAGES = 7i64;
+async func:all_pages = NIL(Tester->:t, ThemeKind:k) {
+    t.config.width = 1000i64; t.config.height = 700i64;
+    t.config.theme = k;
+    int64:i = 0i64;
+    while (i < PAGES) decreases (PAGES - i) {
+        Shown:s = Shown{ g: raw new_gallery() };
+        s.g.page = i;
+        drop begin(t, @s);
+        relay (await audit(t, @s));
+        drop s.ends();
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+async func:random_deeds = NIL(Tester->:t, int64:part) {
+    t.config.width = 1000i64; t.config.height = 700i64;
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) {
+        t.config.seed = t.config.seed +% ((1000i64 * part) + i) =>! uint64;
+        Shown:s = Shown{ g: raw new_gallery() };
+        relay (await fuzz(t, @s, 400i64));
+        drop s.ends();
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+pub async func:run_gallery = NIL(Tester->:t, string:test) {
+    if (raw is_test(test, "gallery: rules in dark")) { relay (await all_pages(t, ThemeKind.Dark)); }
+    else if (raw is_test(test, "gallery: rules in light")) { relay (await all_pages(t, ThemeKind.Light)); }
+    else if (raw is_test(test, "gallery: rules in contrast")) { relay (await all_pages(t, ThemeKind.Contrast)); }
+    else if (raw is_test(test, "gallery: random deeds 1")) { relay (await random_deeds(t, 1i64)); }
+    else if (raw is_test(test, "gallery: random deeds 2")) { relay (await random_deeds(t, 2i64)); }
+    else if (raw is_test(test, "gallery: random deeds 3")) { relay (await random_deeds(t, 3i64)); }
+    else if (raw is_test(test, "gallery: random deeds 4")) { relay (await random_deeds(t, 4i64)); }
+    pass NIL;
+};

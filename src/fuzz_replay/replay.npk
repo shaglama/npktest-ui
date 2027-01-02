@@ -1,0 +1,82 @@
+mod:replay;
+
+// Plays an .npkreplay with a program, and says where it goes another way than when it was written: which frame is the first with other pixels.
+use "../../../npkgui/src/app/program.npk".{Program};
+use "../../../npkgui/src/system/os_files.npk".{same_text, add_all, WholeFile, read_whole};
+use "../contracts/test_errors.npk".*;
+use "../contracts/test_types.npk".*;
+use "../harness/play.npk".{play};
+use "../harness/steps.npk".{begin};
+use "../harness/test_fonts.npk".{fonts_hash};
+use "../harness/tester.npk".*;
+use "../store/words.npk".{hex_of};
+use "./replay_format.npk".*;
+use "./shrink.npk".{Model, fails_again};
+
+// The file at this path
+pub func:open_replay = Replay(Tester->:t, string:path) {
+    WholeFile:f = raw read_whole(string_bytes(path), MOST_FILE);
+    if (!f.good) { drop blame(t, "replay", `&{path} can't be read`); fail ETuiReplayDamaged; }
+    Replay:r = raw read_replay(f.bytes[0i64...f.bytes.len]);
+    if (r.fault != ReplayFault.None) {
+        string:why = raw fault_words(r.fault);
+        drop blame(t, "replay", `&{path}: &{why}`);
+        if ((r.fault == ReplayFault.Version) || (r.fault == ReplayFault.StepsVersion)) { fail ETuiReplayVersion; }
+        fail ETuiReplayDamaged;
+    }
+    pass move(r);
+};
+// The window as it was then. The limits stay those of this test, for a file shouldn't say them
+func:take_config = NIL(Tester->:t, Replay->:r) never fails {
+    StageConfig:c = r.config;
+    c.most_virtual_us = t.config.most_virtual_us;
+    c.most_shrink_replays = t.config.most_shrink_replays;
+    c.most_bundle_bytes = t.config.most_bundle_bytes;
+    c.keeps_frames = t.config.keeps_frames;
+    c.backend = t.config.backend;
+    t.config = c;
+    pass NIL;
+};
+func:compare_frames = NIL(Tester->:t, Replay->:r) {
+    int64:n = is (t.trace.frames.count < r.trace.frames.count) : t.trace.frames.count : r.trace.frames.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        FrameMark:a = t.trace.frames[i];
+        FrameMark:b = r.trace.frames[i];
+        bool:same = (a.at_us == b.at_us) && ((a.hash == b.hash) || !t.config.draws || (t.config.backend == Backend.Lavapipe));
+        if (!same) {
+            drop list_clear(@t.rule);
+            drop blame(t, "diverged", is (a.at_us == b.at_us) : `frame &{i + 1i64}, at &{a.at_us} us, looks different now than when the file was written` : `frame &{i + 1i64} is at &{a.at_us} us now, and was at &{b.at_us} us`);
+            if (r.fonts != (raw fonts_hash(t))) { drop say(t, "    it was written with other fonts"); }
+            fail ETuiReplayDiverged;
+        }
+        i = i + 1i64;
+    }
+    if (t.trace.frames.count != r.trace.frames.count) { drop list_clear(@t.rule); drop blame(t, "diverged", `there are &{t.trace.frames.count} frames now, and there were &{r.trace.frames.count}`); fail ETuiReplayDiverged; }
+    pass NIL;
+};
+// True when the same is wrong again. False when nothing is: what the file tells of was either a thing that the test itself had expected, or it is repaired
+func:judge_again = bool(Tester->:t, Replay->:r) {
+    relay compare_frames(t, r);
+    if (t.rule.count == 0i64) { pass false; }
+    if (raw same_text(t.rule[0i64...t.rule.count], r.rule[0i64...r.rule.count])) { pass true; }
+    string:now = raw text_of(t.rule[0i64...t.rule.count]);
+    string:before = raw text_of(r.rule[0i64...r.rule.count]);
+    drop list_clear(@t.rule);
+    drop blame(t, "diverged", `"&{now}" is wrong now, and "&{before}" was when the file was written`);
+    fail ETuiReplayDiverged;
+};
+pub async func:replay<P: Program> = bool(Tester->:t, P->:p, Replay->:r) {
+    drop take_config(t, r);
+    drop begin(t, p);
+    Result<NIL>:e = await play(t, p, @r.trace);
+    if (e.is_error && (t.rule.count == 0i64)) { relay e; }
+    pass (relay judge_again(t, r));
+};
+// The same for a program that says itself what is wrong: what fuzz has written
+pub async func:replay_model<P: Program & Model> = bool(Tester->:t, P->:p, Replay->:r) {
+    drop take_config(t, r);
+    bool:bad = relay (await fails_again(t, p, @r.trace));
+    discard(bad);
+    pass (relay judge_again(t, r));
+};

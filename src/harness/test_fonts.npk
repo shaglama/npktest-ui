@@ -1,0 +1,69 @@
+mod:test_fonts;
+
+// Fonts for tests only, for scripts that those of npkgui don't have. A list beside them says what each file has to be, and nothing is drawn with another one.
+use "../../../npkcompress/src/checksum/xxhash.npk".{xxh64};
+use "../../../npkgui/src/fonts/embedded_font.npk".{embedded_font};
+use "../../../npkgui/src/fonts/font_index.npk".{FaceSource};
+use "../../../npkgui/src/fonts/fonts.npk".{add_font};
+use "../../../npkgui/src/text/paragraph.npk".{TextEngine};
+use "../../../npkrender-scene/src/api/npkrender_scene_api.npk".{SceneRenderer};
+use "../../../npkgui/src/system/os_files.npk".{WholeFile, read_whole};
+use "../contracts/test_errors.npk".*;
+use "../store/confined.npk".{read_inside};
+use "../store/words.npk".*;
+use "./tester.npk".*;
+
+fixed int64:MOST_FONT = 67108864i64;
+func:chain = uint64(uint64:a, uint64:b) pure never fails { pass ((a ^ b) *% 6364136223846793005u64) ^ (a >> 29u64); };
+// Of every font that a picture can have letters of: the files that the toolkit brings, or the one in the program itself where there are none, and what the test has added
+pub func:fonts_hash = uint64(Tester->:t) never fails {
+    if (t.own_fonts == 0u64) {
+        uint64:h = 1u64;
+        int64:n = t.engines[0i64].fonts.index.rows.count;
+        int64:files = 0i64;
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) {
+            if ((t.engines[0i64].fonts.index.rows[i].source == FaceSource.Bundled) && (t.engines[0i64].fonts.index.rows[i].path.count > 0i64)) {
+                List<uint8>:path = raw list_init::<uint8>(64i64);
+                int64:k = 0i64;
+                while (k < t.engines[0i64].fonts.index.rows[i].path.count) decreases (t.engines[0i64].fonts.index.rows[i].path.count - k) { drop list_push(@path, t.engines[0i64].fonts.index.rows[i].path[k]); k = k + 1i64; }
+                WholeFile:f = raw read_whole(path[0i64...path.count], MOST_FONT);
+                h = raw chain(h, raw xxh64(f.bytes[0i64...f.bytes.len], 0u64));
+                files = files + 1i64;
+            }
+            i = i + 1i64;
+        }
+        if (files == 0i64) { buffer:e = raw embedded_font(); h = raw chain(h, raw xxh64(e[0i64...e.len], 0u64)); }
+        t.own_fonts = h;
+    }
+    pass raw chain(t.own_fonts, t.added_fonts);
+};
+// The fonts of a folder with a MANIFEST.tsv, in which the sixth column is how long a file is and the eighth its XXH64
+pub func:add_fonts = NIL(Tester->:t, string:folder) {
+    WholeFile:m = raw read_inside(folder, "MANIFEST.tsv", 1048576i64);
+    if (!m.good) { drop blame(t, "fonts", `&{folder}/MANIFEST.tsv can't be read`); fail ETuiFontSetMismatch; }
+    fixed uint8[]:b = m.bytes[0i64...m.bytes.len];
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        int64:stop = raw line_stop(b, at);
+        fixed uint8[]:line = b[at...stop];
+        at = stop + 1i64;
+        if (line.len == 0i64) { continue; }
+        if (line[0i64] == 35u8) { continue; }
+        Span:n = raw column_of(line, 0i64);
+        Span:s = raw column_of(line, 5i64);
+        Span:x = raw column_of(line, 7i64);
+        string:name = raw owned(line[n.from...n.to]);
+        Number:size = raw number_of(line[s.from...s.to]);
+        HexNumber:hash = raw number_of_hex(line[x.from...x.to]);
+        WholeFile:f = raw read_inside(folder, name, MOST_FONT);
+        bool:same = f.good && size.good && hash.good && (f.bytes.len == size.value);
+        if (same) { same = (raw xxh64(f.bytes[0i64...f.bytes.len], 0u64)) == hash.value; }
+        if (!same) { drop blame(t, "fonts", `&{folder}/&{name} isn't the font that the list says`); fail ETuiFontSetMismatch; }
+        TextEngine->:e = raw engine_at(t);
+        SceneRenderer->:r = raw renderer_of(t);
+        if ((raw add_font(@e.fonts, @r.assets.fonts, move(f.bytes))) == 0i64) { drop blame(t, "fonts", `&{folder}/&{name} isn't a font`); fail ETuiFontSetMismatch; }
+        t.added_fonts = raw chain(t.added_fonts, hash.value);
+    }
+    pass NIL;
+};

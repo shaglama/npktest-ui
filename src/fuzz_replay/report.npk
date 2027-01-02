@@ -1,0 +1,111 @@
+mod:report;
+
+// A failure in Markdown, for a person. What comes from the program under test is only ever text in it: a name like "<script>" or "](javascript:x)" is shown, and does nothing.
+use "../../../npkgui/src/system/os_files.npk".{add_all, FileKind, Folder};
+use "../../../npkgui/src/text/utf8.npk".{Char, char_at};
+use "../contracts/test_types.npk".*;
+use "../harness/tester.npk".*;
+use "../store/confined.npk".*;
+use "../store/picture_files.npk".{PictureBytes, png_of};
+use "../store/words.npk".*;
+use "./replay_file.npk".{replay_bytes, tree_lines, plain_story};
+
+// Letters that turn the direction of what follows, or can't be seen at all: with them a text could look like another one
+func:is_hidden = bool(uint32:c) pure never fails {
+    pass ((c < 32u32) && (c != 10u32)) || (c == 127u32) || ((c >= 128u32) && (c < 160u32)) || ((c >= 8203u32) && (c <= 8207u32)) || ((c >= 8232u32) && (c <= 8238u32)) || ((c >= 8288u32) && (c <= 8303u32)) || (c == 65279u32) || ((c >= 917504u32) && (c < 917760u32));
+};
+func:put_character = NIL(List<uint8>->:o, fixed uint8[]:b, int64:at, Char:c) never fails {
+    if (c.c == 65533u32) { drop add_all(o, string_bytes("�")); pass NIL; }
+    drop add_all(o, b[at...(at + c.size)]);
+    pass NIL;
+};
+// In a line of text: whatever means something to Markdown or HTML has a \ before it, or is written as an entity
+pub func:put_escaped = NIL(List<uint8>->:o, fixed uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        Char:c = raw char_at(b, i);
+        int64:at = i;
+        i = is (at + c.size > b.len) : b.len : at + c.size;
+        if (c.c == 38u32) { drop add_all(o, string_bytes("&amp;")); continue; }
+        if (c.c == 60u32) { drop add_all(o, string_bytes("&lt;")); continue; }
+        if (c.c == 62u32) { drop add_all(o, string_bytes("&gt;")); continue; }
+        if ((c.c == 10u32) || (raw is_hidden(c.c))) { drop list_push(o, 32u8); continue; }
+        bool:sign = ((c.c >= 33u32) && (c.c <= 47u32)) || ((c.c >= 58u32) && (c.c <= 64u32)) || ((c.c >= 91u32) && (c.c <= 96u32)) || ((c.c >= 123u32) && (c.c <= 126u32));
+        if (sign) { drop list_push(o, 92u8); }
+        drop put_character(o, b, at, c);
+    }
+    pass NIL;
+};
+// As a block that is shown as it is. Each line has four spaces before it, which no content can end as it could end a fence
+pub func:put_block = NIL(List<uint8>->:o, fixed uint8[]:b) never fails {
+    bool:fresh = true;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        Char:c = raw char_at(b, i);
+        int64:at = i;
+        i = is (at + c.size > b.len) : b.len : at + c.size;
+        if (fresh) { drop add_all(o, string_bytes("    ")); fresh = false; }
+        if (c.c == 10u32) { drop list_push(o, 10u8); fresh = true; continue; }
+        if (raw is_hidden(c.c)) { drop list_push(o, 32u8); continue; }
+        drop put_character(o, b, at, c);
+    }
+    if (!fresh) { drop list_push(o, 10u8); }
+    drop list_push(o, 10u8);
+    pass NIL;
+};
+func:put = NIL(List<uint8>->:o, string:s) never fails { drop add_all(o, string_bytes(s)); pass NIL; };
+fixed int64:MOST_TREE = 65536i64;
+pub func:report_bytes = List<uint8>(Tester->:t, string:picture) never fails {
+    List<uint8>:o = raw list_init::<uint8>(2048i64);
+    drop put(@o, "# ");
+    drop put_escaped(@o, string_bytes(t.suite));
+    drop put(@o, ": ");
+    drop put_escaped(@o, string_bytes(t.test));
+    drop put(@o, "\n\n**");
+    drop put_escaped(@o, t.rule[0i64...t.rule.count]);
+    drop put(@o, "**\n\n");
+    drop put_block(@o, t.said[0i64...t.said.count]);
+    string:facts = `The window is &{t.ui.width >> 6i64} x &{t.ui.height >> 6i64} at &{(t.ui.scale_120 * 100i64) / 120i64} %, &{t.now_us / 1000i64} ms after it was opened, and this is frame &{t.frames}. Seed &{raw hex_of(t.config.seed)}.&{"\n"}&{"\n"}`;
+    drop put(@o, facts);
+    if (string_bytes(picture).len > 0i64) { drop put(@o, "![The window](<"); drop put(@o, picture); drop put(@o, ">)\n\n"); }
+    drop put(@o, "## What was done\n\n");
+    List<uint8>:story = is (t.story.count > 0i64) : raw copied(t.story[0i64...t.story.count]) : raw plain_story(@t.trace);
+    if (story.count == 0i64) { drop put(@o, "Nothing.\n\n"); } else { drop put(@o, "As a scenario, for `run_scenario`:\n\n"); drop put_block(@o, story[0i64...story.count]); }
+    drop put(@o, "## What is in the window\n\n");
+    List<uint8>:tree = raw tree_lines(t);
+    drop put_block(@o, tree[0i64...(is (tree.count > MOST_TREE) : MOST_TREE : tree.count)]);
+    if (t.warned.count > 0i64) { drop put(@o, "## Also noticed\n\n"); drop put_block(@o, t.warned[0i64...t.warned.count]); }
+    if (t.waivers.count > 0i64) { drop put(@o, "## Exceptions\n\n"); }
+    int64:i = 0i64;
+    while (i < t.waivers.count) decreases (t.waivers.count - i) {
+        drop put(@o, "- ");
+        drop put_escaped(@o, string_bytes(t.waivers[i].rule));
+        drop put(@o, " for ");
+        drop put_escaped(@o, string_bytes(t.waivers[i].name));
+        drop put(@o, ": ");
+        drop put_escaped(@o, string_bytes(t.waivers[i].why));
+        drop put(@o, "\n");
+        i = i + 1i64;
+    }
+    drop put(@o, "\nThe rules of accessibility here are those that a program can look at. That all of them are kept doesn't say that a window conforms to WCAG.\n");
+    pass move(o);
+};
+// Writes what is known about a failure into a folder: `NAME.md`, `NAME.png` and `NAME.npkreplay`. False when that isn't possible
+pub func:write_failure = bool(Tester->:t, string:folder) never fails {
+    string:name = raw file_name_of(t.suite, t.test);
+    drop make_root(folder);
+    bool:good = true;
+    string:picture = "";
+    if ((t.frames > 0i64) && (t.pixels.len > 0i64)) {
+        PictureBytes:p = raw png_of(t.pixels[0i64...t.pixels.len], t.wide, t.high);
+        string:png = string_concat(name, ".png");
+        if (p.good) { if (raw write_inside(folder, png, p.bytes[0i64...p.length])) { picture = move(png); } else { good = false; } }
+    }
+    List<uint8>:r = raw report_bytes(t, picture);
+    List<uint8>:b = raw replay_bytes(t);
+    bool:told = raw write_inside(folder, string_concat(name, ".md"), r[0i64...r.count]);
+    bool:kept = raw write_inside(folder, string_concat(name, ".npkreplay"), b[0i64...b.count]);
+    pass good && told && kept;
+};
+// What the files about a test are called
+pub func:file_name_of = string(string:suite, string:test) never fails { pass `&{raw file_word(suite)}.&{raw file_word(test)}`; };

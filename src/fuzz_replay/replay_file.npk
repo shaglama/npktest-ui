@@ -1,0 +1,179 @@
+mod:replay_file;
+
+// Writes an .npkreplay of what a test has done: see replay_format.npk for how it is made up.
+use "../../../npkcompress/src/checksum/xxhash.npk".{xxh64};
+use "../../../npkcompress/src/contracts/stream_types.npk".{StepOutcome, StepStatus};
+use "../../../npkcompress/src/lz4/lz4_codec.npk".{lz4_hash_table, Lz4HashTable, lz4_frame_encode_bound, lz4_frame_encode_all};
+use "../../../npkgui/src/system/os_files.npk".{add_all};
+use "../../../npkgui/src/ui/events.npk".{Role};
+use "../../../npkgui/src/ui/theme.npk".{ThemeKind};
+use "../contracts/test_types.npk".*;
+use "../harness/test_fonts.npk".{fonts_hash};
+use "../harness/tester.npk".*;
+use "../store/picture_files.npk".{PictureBytes, qoi_of};
+use "../store/words.npk".*;
+use "./replay_format.npk".{FORMAT_VERSION, STEPS_VERSION, HEAD, LIMITS, MOST_SECTION};
+use "./step_words.npk".{put_step};
+
+// Seven bits in each byte, the lowest first; those of a number below 0 are turned over, and the lowest bit says so
+func:put_variable = NIL(List<uint8>->:o, int64:n) never fails {
+    uint64:v = is (n < 0i64) : (((-(n + 1i64)) =>! uint64) << 1u64) | 1u64 : (n =>! uint64) << 1u64;
+    int64:turns = 10i64;
+    while (turns > 0i64) decreases turns {
+        turns = turns - 1i64;
+        uint8:low = (v & 127u64) =>! uint8;
+        v = v >> 7u64;
+        if (v == 0u64) { drop list_push(o, low); break; }
+        drop list_push(o, low | 128u8);
+    }
+    pass NIL;
+};
+func:put_section = NIL(List<uint8>->:o, string:tag, fixed uint8[]:plain) never fails {
+    buffer:packed = buffer_new(raw lz4_frame_encode_bound(plain.len));
+    Lz4HashTable:table = raw lz4_hash_table();
+    StepOutcome:s = raw lz4_frame_encode_all(LIMITS, @table, plain, packed[0i64...packed.len]);
+    bool:smaller = (s.status == StepStatus.StreamDone) && (s.bytes_written < plain.len);
+    int64:length = is (smaller) : s.bytes_written : plain.len;
+    drop add_all(o, string_bytes(tag));
+    drop put_number(o, is (smaller) : 1u64 : 0u64, 4i64);
+    drop put_number(o, length =>! uint64, 8i64);
+    drop put_number(o, plain.len =>! uint64, 8i64);
+    drop put_number(o, raw xxh64(plain, 0u64), 8i64);
+    if (smaller) { drop add_all(o, packed[0i64...length]); } else { drop add_all(o, plain); }
+    while ((o.count % 8i64) != 0i64) decreases (8i64 - (o.count % 8i64)) { drop list_push(o, 0u8); }
+    pass NIL;
+};
+func:add_line = NIL(List<uint8>->:o, string:line) never fails { drop add_all(o, string_bytes(line)); drop list_push(o, 10u8); pass NIL; };
+func:theme_number = int64(ThemeKind:k) never fails { pass is (k == ThemeKind.Light) : 1i64 : (is (k == ThemeKind.Contrast) : 2i64 : 0i64); };
+func:config_lines = List<uint8>(Tester->:t) never fails {
+    List<uint8>:o = raw list_init::<uint8>(256i64);
+    StageConfig:c = t.config;
+    drop add_line(@o, "harness npktest-ui");
+    drop add_line(@o, `width &{c.width}`);
+    drop add_line(@o, `height &{c.height}`);
+    drop add_line(@o, `scale &{c.scale_120}`);
+    drop add_line(@o, `theme &{raw theme_number(c.theme)}`);
+    drop add_line(@o, `still &{is (c.still) : 1i64 : 0i64}`);
+    drop add_line(@o, `refresh &{c.refresh_hz}`);
+    drop add_line(@o, `backend &{c.backend =>! int64}`);
+    drop add_line(@o, `level &{c.level =>! int64}`);
+    drop add_line(@o, `rules &{is (c.rules) : 1i64 : 0i64}`);
+    drop add_line(@o, `draws &{is (c.draws) : 1i64 : 0i64}`);
+    drop add_line(@o, `seed &{raw hex_of(c.seed)}`);
+    drop add_line(@o, `fonts &{raw hex_of(raw fonts_hash(t))}`);
+    drop add_line(@o, `suite &{raw text_of(string_bytes(t.suite))}`);
+    drop add_line(@o, `test &{raw text_of(string_bytes(t.test))}`);
+    pass move(o);
+};
+pub func:step_bytes = List<uint8>(Trace->:r) never fails {
+    List<uint8>:o = raw list_init::<uint8>(16i64 * (r.steps.count + 1i64));
+    int64:at = 0i64;
+    int64:atom = 0i64;
+    int64:i = 0i64;
+    while (i < r.steps.count) decreases (r.steps.count - i) {
+        UiStep:s = r.steps[i];
+        List<uint8>:p = raw list_init::<uint8>(32i64);
+        drop put_variable(@p, s.at_us - at);
+        drop put_variable(@p, s.atom - atom);
+        drop put_variable(@p, s.x); drop put_variable(@p, s.y); drop put_variable(@p, s.a); drop put_variable(@p, s.b); drop put_variable(@p, s.c);
+        drop add_all(@p, r.bytes[s.from...s.to]);
+        drop put_variable(@o, s.kind);
+        drop put_variable(@o, p.count);
+        drop add_all(@o, p[0i64...p.count]);
+        at = s.at_us;
+        atom = s.atom;
+        i = i + 1i64;
+    }
+    pass move(o);
+};
+func:frame_bytes = List<uint8>(Trace->:r) never fails {
+    List<uint8>:o = raw list_init::<uint8>(24i64 * (r.frames.count + 1i64));
+    int64:i = 0i64;
+    while (i < r.frames.count) decreases (r.frames.count - i) { drop put_number(@o, r.frames[i].at_us =>! uint64, 8i64); drop put_number(@o, r.frames[i].step =>! uint64, 8i64); drop put_number(@o, r.frames[i].hash, 8i64); i = i + 1i64; }
+    pass move(o);
+};
+// `  button "Save" has the focus, 80 x 32 at 10, 20`: two spaces for each thing that it is in. What has no role is there for the layout only, and no screen reader hears of it
+pub func:tree_lines = List<uint8>(Tester->:t) never fails {
+    List<uint8>:o = raw list_init::<uint8>(1024i64);
+    int64:i = 0i64;
+    while (i < t.ui.nodes.count) decreases (t.ui.nodes.count - i) {
+        if (t.ui.nodes[i].role != Role.None) {
+            string:name = raw called(t, i);
+            int64:k = t.ui.nodes[i].parent;
+            while (k >= 0i64) decreases (k + 1i64) { if ((t.ui.nodes[k].role != Role.None) && (t.ui.nodes[k].parent >= 0i64)) { drop add_all(@o, string_bytes("  ")); } k = t.ui.nodes[k].parent; }
+            drop add_line(@o, `&{name}&{is (t.ui.nodes[i].key == t.ui.focus) : " has the focus" : ""}, &{raw where_of(t, i)}`);
+        }
+        i = i + 1i64;
+    }
+    pass move(o);
+};
+pub func:plain_story = List<uint8>(Trace->:r) never fails { List<uint8>:o = raw list_init::<uint8>(256i64); int64:i = 0i64; while (i < r.steps.count) decreases (r.steps.count - i) { drop put_step(@o, r, i); i = i + 1i64; } pass move(o); };
+// The pictures that are kept, and the last one in any case; the golden one first, if there is one that it should have been
+func:picture_section = List<uint8>(Tester->:t) never fails {
+    List<uint8>:o = raw list_init::<uint8>(1024i64);
+    if (t.wanted.count > 0i64) { drop put_variable(@o, 0i64); drop put_variable(@o, t.wanted.count); drop add_all(@o, t.wanted[0i64...t.wanted.count]); }
+    if (t.kept.count == 0i64) {
+        if (t.frames == 0i64) { pass move(o); }
+        PictureBytes:q = raw qoi_of(t.pixels[0i64...t.pixels.len], t.wide, t.high);
+        if (q.good) { drop put_variable(@o, t.trace.frames.count); drop put_variable(@o, q.length); drop add_all(@o, q.bytes[0i64...q.length]); }
+        pass move(o);
+    }
+    int64:i = 0i64;
+    while (i < t.kept.count) decreases (t.kept.count - i) {
+        KeptFrame:f = t.kept[i];
+        bool:same = false;
+        if (i > 0i64) { same = t.kept[i - 1i64].from == f.from; }
+        // Whoever reads it finds the one before for a number that is missing
+        if (!same) { drop put_variable(@o, f.frame + 1i64); drop put_variable(@o, f.to - f.from); drop add_all(@o, t.kept_bytes[f.from...f.to]); }
+        i = i + 1i64;
+    }
+    pass move(o);
+};
+func:section_of = List<uint8>(string:tag, fixed uint8[]:plain) never fails { List<uint8>:o = raw list_init::<uint8>(64i64); drop put_section(@o, tag, plain); pass move(o); };
+// What has happened in this test so far, as a file
+pub func:replay_bytes = List<uint8>(Tester->:t) never fails {
+    List<uint8>:conf = raw config_lines(t);
+    List<uint8>:steps = raw step_bytes(@t.trace);
+    List<uint8>:frames = raw frame_bytes(@t.trace);
+    List<uint8>:body = raw section_of("CONF", conf[0i64...conf.count]);
+    List<uint8>:evnt = raw section_of("EVNT", steps[0i64...steps.count]);
+    drop add_all(@body, evnt[0i64...evnt.count]);
+    List<uint8>:hash = raw section_of("HASH", frames[0i64...frames.count]);
+    drop add_all(@body, hash[0i64...hash.count]);
+    int64:sections = 3i64;
+    if (t.rule.count > 0i64) {
+        List<uint8>:f = raw list_init::<uint8>(256i64);
+        drop add_all(@f, t.rule[0i64...t.rule.count]);
+        drop add_line(@f, "");
+        drop add_line(@f, `&{t.failed_step}`);
+        drop add_all(@f, t.said[0i64...t.said.count]);
+        List<uint8>:fail_part = raw section_of("FAIL", f[0i64...f.count]);
+        drop add_all(@body, fail_part[0i64...fail_part.count]);
+        List<uint8>:tree = raw tree_lines(t);
+        List<uint8>:accs = raw section_of("ACCS", tree[0i64...tree.count]);
+        drop add_all(@body, accs[0i64...accs.count]);
+        sections = sections + 2i64;
+    }
+    List<uint8>:story = is (t.story.count > 0i64) : raw copied(t.story[0i64...t.story.count]) : raw plain_story(@t.trace);
+    List<uint8>:repr = raw section_of("REPR", story[0i64...story.count]);
+    drop add_all(@body, repr[0i64...repr.count]);
+    sections = sections + 1i64;
+    bool:left = t.left_out;
+    List<uint8>:pictures = raw picture_section(t);
+    if (pictures.count > 0i64) {
+        List<uint8>:fram = raw section_of("FRAM", pictures[0i64...pictures.count]);
+        if ((pictures.count <= MOST_SECTION) && (body.count + fram.count + HEAD <= t.config.most_bundle_bytes)) { drop add_all(@body, fram[0i64...fram.count]); sections = sections + 1i64; } else { left = true; }
+    }
+    List<uint8>:o = raw list_init::<uint8>(body.count + HEAD);
+    drop add_all(@o, string_bytes("NPKRPLY"));
+    drop list_push(@o, 0u8);
+    drop put_number(@o, FORMAT_VERSION =>! uint64, 2i64);
+    drop put_number(@o, STEPS_VERSION =>! uint64, 2i64);
+    drop put_number(@o, is (left) : 1u64 : 0u64, 4i64);
+    drop put_number(@o, sections =>! uint64, 4i64);
+    drop put_number(@o, 0u64, 4i64);
+    uint64:sum = raw xxh64(o[0i64...24i64], 0u64);
+    drop put_number(@o, sum, 8i64);
+    drop add_all(@o, body[0i64...body.count]);
+    pass move(o);
+};

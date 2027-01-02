@@ -1,0 +1,40 @@
+mod:contrast;
+
+// Contrast as WCAG 2.2 has it (1.4.3, 1.4.6 and 1.4.11): how much more light the brighter of two colours has, with a little added to both for the light in the room. Whole numbers, and no rounding that could turn 4.499 into 4.5.
+use "./srgb_q24_lut.npk".{LIGHT_OF};
+
+pub fixed int64:TEXT_AA = 4500i64;              // thousandths
+pub fixed int64:LARGE_AA = 3000i64;
+pub fixed int64:TEXT_AAA = 7000i64;
+pub fixed int64:LARGE_AAA = 4500i64;
+pub fixed int64:SHAPES = 3000i64;
+fixed int64:ONE = 16777216i64;
+// Of 0xRRGGBB, whatever is above that: 0 is black and 2^24 white
+pub func:light_of = int64(uint32:c) never fails {
+    int64:r = LIGHT_OF[((c >> 16u32) & 255u32) => int64];
+    int64:g = LIGHT_OF[((c >> 8u32) & 255u32) => int64];
+    int64:b = LIGHT_OF[(c & 255u32) => int64];
+    pass ((2126i64 * r) + (7152i64 * g) + (722i64 * b) + 5000i64) / 10000i64;
+};
+// (L1 + 0.05) / (L2 + 0.05) in thousandths, never more than it is: 1000 to 21000
+pub func:contrast_of_lights = int64(int64:a, int64:b) pure never fails {
+    int64:high = is (a > b) : a : b;
+    int64:low = is (a > b) : b : a;
+    if ((low < 0i64) || (high > ONE)) { pass 1000i64; }
+    pass (((20i64 * high) + ONE) * 1000i64) / ((20i64 * low) + ONE);
+};
+pub func:ratio_of = int64(uint32:a, uint32:b) never fails { pass (raw contrast_of_lights(raw light_of(a), raw light_of(b))); };
+// Text of 24 pixels, or of 18.67 when it is bold, needs less. `size` in 64ths of a logical pixel
+pub func:is_large_text = bool(int64:size, int64:weight) pure never fails { pass (size >= 1536i64) || ((size * 3i64 >= 3584i64) && (weight >= 700i64)); };
+pub func:needed_for = int64(bool:large, bool:aaa) pure never fails { if (aaa) { pass is (large) : LARGE_AAA : TEXT_AAA; } pass is (large) : LARGE_AA : TEXT_AA; };
+func:mixed = uint32(uint32:over, uint32:under, int64:alpha, uint32:shift) pure never fails { pass ((((((over >> shift) & 255u32) => int64) * alpha) + ((((under >> shift) & 255u32) => int64) * (255i64 - alpha)) + 127i64) / 255i64) =>! uint32; };
+// A colour that can be seen through (`alpha` 0 to 255) on another one
+pub func:laid_over = uint32(uint32:over, uint32:under, int64:alpha) pure never fails {
+    int64:a = is (alpha < 0i64) : 0i64 : (is (alpha > 255i64) : 255i64 : alpha);
+    pass ((raw mixed(over, under, a, 16u32)) << 16u32) | ((raw mixed(over, under, a, 8u32)) << 8u32) | (raw mixed(over, under, a, 0u32));
+};
+// 4512 as `4.51`
+pub func:as_ratio = string(int64:thousandths) never fails {
+    int64:h = (thousandths / 10i64) % 100i64;
+    pass `&{thousandths / 1000i64}.&{is (h < 10i64) : "0" : ""}&{h}:1`;
+};

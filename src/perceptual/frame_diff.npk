@@ -1,0 +1,246 @@
+mod:frame_diff;
+
+// How far two pictures are from each other for an eye, in whole numbers only, so that every machine says the same. Pixels are four bytes: blue, green, red and alpha, multiplied by it; what can be seen through lies on white.
+//
+// What is the same is passed over in tiles of 64 x 64. Elsewhere each pixel gets the distance of Kotsarenko and Ramos (2010) in the colours of NTSC, and those that differ only because an edge is smoothed are found by Vyšniauskas' test (2009), as
+// pixelmatch 7.2.0 does both. A pixel alone says little: what counts is how many wrong ones are close together, how alike the brightness of a tile is, and whether a whole tile is a little too bright.
+use "../contracts/test_types.npk".{Profile, Tolerance};
+
+pub fixed int64:TILE = 64i64;
+pub fixed int64:WINDOW = 8i64;
+pub fixed int64:BLACK_AND_WHITE = 32857i64;     // the distance of these two; the farthest are cyan and red, with 35,215
+// What a pixel of the marks says
+pub fixed uint8:MARK_SAME = 0u8;
+pub fixed uint8:MARK_NEAR = 1u8;                // another colour, and no eye sees it
+pub fixed uint8:MARK_SMOOTH = 2u8;              // an edge that is smoothed in another way
+pub fixed uint8:MARK_WRONG = 3u8;
+#[derive(Copy)]
+pub struct:DiffVerdict = {
+    bool:same;                                  // within the tolerance
+    int64:tiles; int64:changed;                 // of 64 x 64, and how many aren't the same to the byte
+    int64:different; int64:smooth; int64:wrong;             // pixels: all that differ, those that Vyšniauskas' test takes out, and those that are left
+    int64:most_delta;
+    int64:crowd; int64:worst_x; int64:worst_y;  // the most wrong pixels in a square of 8 x 8, and its upper left corner
+    int64:least_ssim_1000;                      // of the brightness, of the tile that is least alike
+    int64:worst_mean_64;                        // how far the mean brightness of a tile is off at most, in 64ths
+};
+// Two renderers that are both right differ by 2 of 35,215 at most, and not at all in the mean: tests/tui11_corpus.py shows that, and that these limits find a button which stands a pixel off, a missing dot, and letters that cover an eighth too much
+pub func:tolerance_of = Tolerance(Profile:p) pure never fails {
+    pick (p) {
+        (Profile.Exact) { pass Tolerance{ most_delta: -1i64, most_in_window: 0i64, least_ssim_1000: 1000i64, most_mean_64: 0i64 }; },
+        (Profile.Tolerant) { pass Tolerance{ most_delta: 352i64, most_in_window: 0i64, least_ssim_1000: 998i64, most_mean_64: 128i64 }; },
+        (Profile.CrossBackend) { pass Tolerance{ most_delta: 88i64, most_in_window: 2i64, least_ssim_1000: 990i64, most_mean_64: 32i64 }; }
+    }
+};
+#[derive(Copy)]
+struct:Rgb = { int64:r; int64:g; int64:b; };
+func:lower = int64(int64:a, int64:b) pure never fails { pass is (a < b) : a : b; };
+func:higher = int64(int64:a, int64:b) pure never fails { pass is (a > b) : a : b; };
+// A pixel on white
+func:rgb_at = Rgb(fixed uint8[]:p, int64:at) never fails {
+    int64:white = 255i64 - (p[at + 3i64] => int64);
+    pass Rgb{ r: raw lower((p[at + 2i64] => int64) + white, 255i64), g: raw lower((p[at + 1i64] => int64) + white, 255i64), b: raw lower((p[at] => int64) + white, 255i64) };
+};
+pub func:yiq_perceptual_delta_scaled = int64(uint8:r1, uint8:g1, uint8:b1, uint8:r2, uint8:g2, uint8:b2) pure never fails {
+    pass (raw delta_of((r1 => int64) - (r2 => int64), (g1 => int64) - (g2 => int64), (b1 => int64) - (b2 => int64)));
+};
+// Of the differences of red, green and blue. The matrix has six digits, and the result is within 1 of pixelmatch's
+func:delta_of = int64(int64:dr, int64:dg, int64:db) pure never fails {
+    int64:y = (dr * 298895i64) + (dg * 586622i64) + (db * 114482i64);
+    int64:i = (dr * 595978i64) - (dg * 274176i64) - (db * 321802i64);
+    int64:q = (dr * 211470i64) - (dg * 522617i64) + (db * 311147i64);
+    pass ((((y * y) / 1000000i64) * 5053i64) + (((i * i) / 1000000i64) * 2990i64) + (((q * q) / 1000000i64) * 1957i64) + 5000000000i64) / 10000000000i64;
+};
+// The same of brightness alone, with a sign, in eight digits: whether it is 0 decides something
+func:brighter = int64(Rgb:a, Rgb:b) pure never fails { pass ((a.r - b.r) * 29889531i64) + ((a.g - b.g) * 58662247i64) + ((a.b - b.b) * 11448223i64); };
+func:luma = int64(Rgb:c) pure never fails { pass ((c.r * 19589i64) + (c.g * 38444i64) + (c.b * 7503i64) + 32768i64) >> 16i64; };
+func:same_pixel = bool(fixed uint8[]:p, int64:a, int64:b) never fails { pass (p[a] == p[b]) && (p[a + 1i64] == p[b + 1i64]) && (p[a + 2i64] == p[b + 2i64]) && (p[a + 3i64] == p[b + 3i64]); };
+// Whether three of its neighbours or more are just like it. At the edge of the picture one is taken to be
+func:has_siblings = bool(fixed uint8[]:p, int64:w, int64:h, int64:x, int64:y) never fails {
+    int64:same = is ((x == 0i64) || (y == 0i64) || (x == w - 1i64) || (y == h - 1i64)) : 1i64 : 0i64;
+    int64:own = 4i64 * ((y * w) + x);
+    for (int64:i in 0i64...9i64) {
+        int64:nx = x + (i % 3i64) - 1i64;
+        int64:ny = y + (i / 3i64) - 1i64;
+        if ((i != 4i64) && (nx >= 0i64) && (ny >= 0i64) && (nx < w) && (ny < h)) { if (raw same_pixel(p, own, 4i64 * ((ny * w) + nx))) { same = same + 1i64; } }
+    }
+    pass same > 2i64;
+};
+// Whether this pixel of `p` is on an edge that is smoothed: it has darker and brighter neighbours, and the darkest or the brightest of them belongs to an area of one colour, in both pictures
+pub func:is_vysniauskas_aa_pixel = bool(fixed uint8[]:p, fixed uint8[]:other, int64:w, int64:h, int64:x, int64:y) never fails {
+    int64:same = is ((x == 0i64) || (y == 0i64) || (x == w - 1i64) || (y == h - 1i64)) : 1i64 : 0i64;
+    Rgb:own = raw rgb_at(p, 4i64 * ((y * w) + x));
+    int64:least = 0i64; int64:least_x = 0i64; int64:least_y = 0i64;
+    int64:most = 0i64; int64:most_x = 0i64; int64:most_y = 0i64;
+    // Column by column, as pixelmatch goes: of two that are as dark the first one counts
+    for (int64:i in 0i64...9i64) {
+        int64:nx = x + (i / 3i64) - 1i64;
+        int64:ny = y + (i % 3i64) - 1i64;
+        if ((i != 4i64) && (nx >= 0i64) && (ny >= 0i64) && (nx < w) && (ny < h)) {
+            int64:d = raw brighter(own, raw rgb_at(p, 4i64 * ((ny * w) + nx)));
+            if (d == 0i64) { same = same + 1i64; if (same > 2i64) { pass false; } }
+            else if (d < least) { least = d; least_x = nx; least_y = ny; }
+            else if (d > most) { most = d; most_x = nx; most_y = ny; }
+        }
+    }
+    if ((least == 0i64) || (most == 0i64)) { pass false; }
+    if ((raw has_siblings(p, w, h, least_x, least_y)) && (raw has_siblings(other, w, h, least_x, least_y))) { pass true; }
+    pass (raw has_siblings(p, w, h, most_x, most_y)) && (raw has_siblings(other, w, h, most_x, most_y));
+};
+func:load_32 = simd<uint64, 4>(fixed uint8[]:from, int64:at) never fails {
+    fixed uint8[]:w = from[at...(at + 32i64)];
+    simd<uint64, 4>:v = simd(0u64);
+    discard(mmov((@v) =>! wild uint8->, w.ptr =>! wild uint8->, 32i64));
+    pass v;
+};
+// Whether two rows of bytes are the same. All of them are looked at, 32 at once: most rows are the same, and whether to go on costs more than going on
+func:same_row = bool(fixed uint8[]:a, fixed uint8[]:b) never fails {
+    int64:n = raw lower(a.len, b.len);
+    simd<uint64, 4>:d = simd(0u64);
+    int64:i = 0i64;
+    while (i + 32i64 <= n) decreases (n - i) { d = d | ((raw load_32(a, i)) ^ (raw load_32(b, i))); i = i + 32i64; }
+    uint8:rest = 0u8;
+    while (i < n) decreases (n - i) { rest = rest | (a[i] ^ b[i]); i = i + 1i64; }
+    pass (rest == 0u8) && ((d[0i64] | d[1i64] | d[2i64] | d[3i64]) == 0u64);
+};
+#[derive(Copy)]
+struct:TileFacts = { int64:ssim_1000; int64:mean_64; };
+// How alike the brightness of a tile is: the mean of Wang's measure over its squares of 8 x 8, and how far its mean is off
+func:compare_tile = TileFacts(fixed uint8[]:a, fixed uint8[]:b, int64:w, int64:x0, int64:y0, int64:x1, int64:y1) never fails {
+    int64:sum = 0i64;
+    int64:squares = 0i64;
+    int64:off = 0i64;
+    int64:by = y0;
+    while (by < y1) decreases (y1 - by) {
+        int64:bx = x0;
+        int64:y2 = raw lower(by + WINDOW, y1);
+        while (bx < x1) decreases (x1 - bx) {
+            int64:x2 = raw lower(bx + WINDOW, x1);
+            int64:sa = 0i64; int64:sb = 0i64; int64:saa = 0i64; int64:sbb = 0i64; int64:sab = 0i64;
+            for (int64:y in by...y2) {
+                for (int64:x in bx...x2) {
+                    int64:at = 4i64 * ((y * w) + x);
+                    int64:va = raw luma(raw rgb_at(a, at));
+                    int64:vb = raw luma(raw rgb_at(b, at));
+                    sa = sa + va; sb = sb + vb; saa = saa + (va * va); sbb = sbb + (vb * vb); sab = sab + (va * vb);
+                }
+            }
+            int64:n = (y2 - by) * (x2 - bx);
+            off = off + sb - sa;
+            // ((2 ma mb + C1) (2 cov + C2)) / ((ma^2 + mb^2 + C1) (va + vb + C2)), everything times n^2, with C1 = 6.5025 and C2 = 58.5225
+            int64:c1 = (n * n * 65025i64) / 10000i64;
+            int64:c2 = (n * n * 585225i64) / 10000i64;
+            int128:top = (((2i64 * sa * sb) + c1) => int128) * (((2i64 * ((n * sab) - (sa * sb))) + c2) => int128);
+            int128:under = (((sa * sa) + (sb * sb) + c1) => int128) * (((n * saa) - (sa * sa) + (n * sbb) - (sb * sb) + c2) => int128);
+            if (under > 0i128) { sum = sum + (((top * 1000000i128) / under) =>! int64); squares = squares + 1i64; }
+            bx = x2;
+        }
+        by = y2;
+    }
+    int64:all = (x1 - x0) * (y1 - y0);
+    pass TileFacts{ ssim_1000: is (squares == 0i64) : 1000i64 : (sum / squares) / 1000i64, mean_64: is (all == 0i64) : 0i64 : (off * 64i64) / all };
+};
+// The square of 8 x 8 with the most wrong pixels, within a box that has all of them
+func:find_crowd = NIL(fixed uint8[]:marks, int64:w, int64:h, int64:x0, int64:y0, int64:x1, int64:y1, DiffVerdict->:v) never fails {
+    int64:left = raw higher(x0 - WINDOW + 1i64, 0i64);
+    int64:top = raw higher(y0 - WINDOW + 1i64, 0i64);
+    buffer:columns = buffer_new(w);                                 // wrong pixels in the last eight rows
+    int64:y = top;
+    while (y < y1) decreases (y1 - y) {
+        int64:sum = 0i64;
+        int64:x = left;
+        while (x < x1) decreases (x1 - x) {
+            if (marks[(y * w) + x] == MARK_WRONG) { columns[x] = columns[x] +% 1u8; }
+            if (y - WINDOW >= top) { if (marks[((y - WINDOW) * w) + x] == MARK_WRONG) { columns[x] = columns[x] -% 1u8; } }
+            sum = sum + (columns[x] => int64);
+            if (x - WINDOW >= left) { sum = sum - (columns[x - WINDOW] => int64); }
+            if (sum > v.crowd) { v.crowd = sum; v.worst_x = raw higher(x - WINDOW + 1i64, 0i64); v.worst_y = raw higher(y - WINDOW + 1i64, 0i64); }
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    if (v.worst_x + WINDOW > w) { v.worst_x = raw higher(w - WINDOW, 0i64); }
+    if (v.worst_y + WINDOW > h) { v.worst_y = raw higher(h - WINDOW, 0i64); }
+    pass NIL;
+};
+// Which tiles of the rows from y0 to y1 aren't the same. Row after row through the whole picture, as memory likes it
+func:find_changed = NIL(fixed uint8[]:a, fixed uint8[]:b, int64:w, int64:y0, int64:y1, uint8[]:odd) never fails {
+    int64:k = 0i64;
+    while (k < odd.len) decreases (odd.len - k) { odd[k] = 0u8; k = k + 1i64; }
+    int64:y = y0;
+    while (y < y1) decreases (y1 - y) {
+        int64:at = 4i64 * y * w;
+        fixed uint8[]:p = a[at...at + (4i64 * w)];
+        fixed uint8[]:q = b[at...at + (4i64 * w)];
+        if (!(raw same_row(p, q))) {
+            int64:x = 0i64;
+            while (x < w) decreases (w - x) { int64:x1 = raw lower(x + TILE, w); if (!(raw same_row(p[4i64 * x...4i64 * x1], q[4i64 * x...4i64 * x1]))) { odd[x / TILE] = 1u8; } x = x1; }
+        }
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+pub func:no_verdict = DiffVerdict() pure never fails {
+    pass DiffVerdict{ same: false, tiles: 0i64, changed: 0i64, different: 0i64, smooth: 0i64, wrong: 0i64, most_delta: 0i64, crowd: 0i64, worst_x: 0i64, worst_y: 0i64, least_ssim_1000: 1000i64, worst_mean_64: 0i64 };
+};
+// Compares two pictures of one size, and says of each pixel what it is, a byte for each. The marks have to be 0 before
+pub func:diff_marked = DiffVerdict(fixed uint8[]:a, fixed uint8[]:b, int64:w, int64:h, Tolerance:t, uint8[]:marks) never fails {
+    DiffVerdict:v = raw no_verdict();
+    if ((w < 1i64) || (h < 1i64) || (w > 65536i64) || (h > 65536i64)) { pass v; }
+    if ((a.len < 4i64 * w * h) || (b.len < 4i64 * w * h) || (marks.len < w * h)) { pass v; }
+    int64:x_low = w; int64:y_low = h; int64:x_high = 0i64; int64:y_high = 0i64;
+    bool:alike = true;
+    buffer:odd = buffer_new((w / TILE) + 1i64);                                 // for each tile of a row of them, whether it has changed
+    int64:ty = 0i64;
+    while (ty < h) decreases (h - ty) {
+        int64:y1 = raw lower(ty + TILE, h);
+        drop find_changed(a, b, w, ty, y1, odd[0i64...odd.len]);
+        int64:tx = 0i64;
+        while (tx < w) decreases (w - tx) {
+            int64:x1 = raw lower(tx + TILE, w);
+            v.tiles = v.tiles + 1i64;
+            bool:same = odd[tx / TILE] == 0u8;
+            int64:y = ty;
+            if (!same) {
+                v.changed = v.changed + 1i64;
+                y = ty;
+                while (y < y1) decreases (y1 - y) {
+                    int64:x = tx;
+                    while (x < x1) decreases (x1 - x) {
+                        int64:i = (y * w) + x;
+                        if ((a[4i64 * i] != b[4i64 * i]) || (a[(4i64 * i) + 1i64] != b[(4i64 * i) + 1i64]) || (a[(4i64 * i) + 2i64] != b[(4i64 * i) + 2i64]) || (a[(4i64 * i) + 3i64] != b[(4i64 * i) + 3i64])) {
+                            v.different = v.different + 1i64;
+                            Rgb:p = raw rgb_at(a, 4i64 * i);
+                            Rgb:q = raw rgb_at(b, 4i64 * i);
+                            int64:d = raw delta_of(p.r - q.r, p.g - q.g, p.b - q.b);
+                            if (d > v.most_delta) { v.most_delta = d; }
+                            if (d <= t.most_delta) { marks[i] = MARK_NEAR; }
+                            else if ((t.most_delta >= 0i64) && ((raw is_vysniauskas_aa_pixel(a, b, w, h, x, y)) || (raw is_vysniauskas_aa_pixel(b, a, w, h, x, y)))) { marks[i] = MARK_SMOOTH; v.smooth = v.smooth + 1i64; }
+                            else {
+                                marks[i] = MARK_WRONG;
+                                v.wrong = v.wrong + 1i64;
+                                x_low = raw lower(x_low, x); y_low = raw lower(y_low, y); x_high = raw higher(x_high, x + 1i64); y_high = raw higher(y_high, y + 1i64);
+                            }
+                        }
+                        x = x + 1i64;
+                    }
+                    y = y + 1i64;
+                }
+                TileFacts:f = raw compare_tile(a, b, w, tx, ty, x1, y1);
+                if (f.ssim_1000 < v.least_ssim_1000) { v.least_ssim_1000 = f.ssim_1000; }
+                int64:off = is (f.mean_64 < 0i64) : -f.mean_64 : f.mean_64;
+                if (off > v.worst_mean_64) { v.worst_mean_64 = off; }
+                if ((f.ssim_1000 < t.least_ssim_1000) || (off > t.most_mean_64)) { alike = false; }
+            }
+            tx = x1;
+        }
+        ty = y1;
+    }
+    if (v.wrong > 0i64) { drop find_crowd(marks, w, h, x_low, y_low, x_high, y_high, @v); }
+    v.same = is (t.most_delta < 0i64) : v.different == 0i64 : alike && (v.crowd <= t.most_in_window);
+    pass v;
+};
+pub func:diff_frames = DiffVerdict(fixed uint8[]:a, fixed uint8[]:b, int64:w, int64:h, Tolerance:t) never fails {
+    buffer:marks = buffer_new(is ((w > 0i64) && (h > 0i64) && (w <= 65536i64) && (h <= 65536i64)) : w * h : 0i64);
+    pass (raw diff_marked(a, b, w, h, t, marks[0i64...marks.len]));
+};

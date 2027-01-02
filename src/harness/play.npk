@@ -1,0 +1,64 @@
+mod:play;
+
+// A trace once more. Whoever plays it goes the same way as who made it, so that each frame has the same pixels at the same time; and the steps of the new trace are those of the old one.
+use "../../../npkgui/src/app/program.npk".{Program};
+use "../a11y_audit/audit.npk".{audit_again};
+use "../contracts/test_types.npk".*;
+use "../fuzz_replay/faults.npk".{hurt_process, driver_process};
+use "../store/words.npk".{copied};
+use "./pump.npk".{pump, pass_time};
+use "./steps.npk".*;
+use "./tester.npk".*;
+use "./work.npk".{work_step};
+
+func:play_plain<P: Program> = NIL(Tester->:t, P->:p, Trace->:r, UiStep:s) never fails {
+    List<uint8>:text = raw copied(r.bytes[s.from...s.to]);
+    drop hand(t, p, s, text[0i64...text.count]);
+    pass NIL;
+};
+func:play_fault = NIL(Tester->:t, UiStep:s) never fails { drop trace_step(t, s, string_bytes("")); discard(raw hurt_process(raw driver_process(t), s.a)); pass NIL; };
+// Step `i` of a trace that isn't the tester's own
+pub async func:play_step<P: Program> = NIL(Tester->:t, P->:p, Trace->:r, int64:i) {
+    UiStep:s = r.steps[i];
+    bool:counts = (s.kind == STEP_TIME) || (s.kind == STEP_FRAME);
+    t.atom = is (counts) : s.atom - 1i64 : s.atom;
+    if (s.kind == STEP_TIME) { relay (await pass_time(t, p, s.a, s.b == 1i64)); }
+    else if (s.kind == STEP_FRAME) { relay (await pump(t, p)); }
+    else if (s.kind == STEP_AUDIT) { relay (await audit_again(t, p, s.a)); }
+    else if (s.kind == STEP_WORK) { relay (await work_step(t, p)); }
+    else if (s.kind == STEP_FAULT) { drop play_fault(t, s); }
+    else { drop play_plain(t, p, r, s); }
+    pass NIL;
+};
+// All of them, from the beginning of the window on
+pub async func:play<P: Program> = NIL(Tester->:t, P->:p, Trace->:r) {
+    int64:i = 0i64;
+    while (i < r.steps.count) decreases (r.steps.count - i) { relay (await play_step(t, p, r, i)); i = i + 1i64; }
+    pass NIL;
+};
+
+// --- Traces as such
+pub func:copy_trace = Trace(Trace->:r) never fails {
+    Trace:o = raw new_trace();
+    int64:i = 0i64;
+    while (i < r.steps.count) decreases (r.steps.count - i) { drop list_push(@o.steps, r.steps[i]); i = i + 1i64; }
+    i = 0i64;
+    while (i < r.bytes.count) decreases (r.bytes.count - i) { drop list_push(@o.bytes, r.bytes[i]); i = i + 1i64; }
+    i = 0i64;
+    while (i < r.frames.count) decreases (r.frames.count - i) { drop list_push(@o.frames, r.frames[i]); i = i + 1i64; }
+    pass move(o);
+};
+// At which step each of its deeds begins, and behind the last one the number of steps
+pub func:starts_of = List<int64>(Trace->:r) never fails {
+    List<int64>:o = raw list_init::<int64>(r.steps.count + 1i64);
+    int64:i = 0i64;
+    while (i < r.steps.count) decreases (r.steps.count - i) {
+        bool:first = i == 0i64;
+        if (!first) { first = r.steps[i].atom != r.steps[i - 1i64].atom; }
+        if (first) { drop list_push(@o, i); }
+        i = i + 1i64;
+    }
+    drop list_push(@o, r.steps.count);
+    pass move(o);
+};
+pub func:deeds_in = int64(Trace->:r) never fails { List<int64>:s = raw starts_of(r); pass s.count - 1i64; };

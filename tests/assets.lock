@@ -1,0 +1,4 @@
+# SHA-256, source, folder below ~/.cache/npktest-ui/assets. tests/assets.py says how the sum is taken and fetches them.
+#
+# What the comparison of pictures is compared with (ISC License)
+b1edeb229346da4a3cd23be6f1542825dab5cafeebfd5da6cdebdb8559214c35  https://registry.npmjs.org/pixelmatch/-/pixelmatch-7.2.0.tgz  pixelmatch

@@ -1,0 +1,36 @@
+mod:targets;
+
+// The arithmetic of two rules of WCAG 2.2 about places: how large a target has to be, or how far from others (2.5.8 and 2.5.5), and how much a focus ring has to change (2.4.13). In 64ths of a logical pixel, which is the pixel of CSS.
+#[derive(Copy)]
+pub struct:HitArea = { int64:x; int64:y; int64:w; int64:h; };
+pub fixed int64:LEAST_TARGET = 1536i64;         // 24 pixels
+pub fixed int64:LARGE_TARGET = 2816i64;         // 44
+fixed int64:FAR = 4194304i64;                   // 65,536 pixels: what is larger or farther counts as this
+func:within_far = int64(int64:v) pure never fails { pass is (v < -FAR) : -FAR : (is (v > FAR) : FAR : v); };
+func:size_of = int64(int64:v) pure never fails { pass is (v < 0i64) : 0i64 : (is (v > FAR) : FAR : v); };
+pub func:is_large_enough = bool(HitArea:a, int64:least) pure never fails { pass (a.w >= least) && (a.h >= least); };
+// Whether a target that is too small is far enough from one other target: a circle of 24 pixels around its middle doesn't meet the other, nor the other's circle when that is too small, too. To touch is not to meet
+pub func:keeps_distance = bool(HitArea:own, HitArea:other) pure never fails {
+    // Everything twice, so that middles are whole numbers
+    int64:cx = (2i64 * (raw within_far(own.x))) + (raw size_of(own.w));
+    int64:cy = (2i64 * (raw within_far(own.y))) + (raw size_of(own.h));
+    int64:x0 = 2i64 * (raw within_far(other.x));
+    int64:y0 = 2i64 * (raw within_far(other.y));
+    int64:x1 = x0 + (2i64 * (raw size_of(other.w)));
+    int64:y1 = y0 + (2i64 * (raw size_of(other.h)));
+    int64:dx = is (cx < x0) : x0 - cx : (is (cx > x1) : cx - x1 : 0i64);
+    int64:dy = is (cy < y0) : y0 - cy : (is (cy > y1) : cy - y1 : 0i64);
+    if ((dx * dx) + (dy * dy) < LEAST_TARGET * LEAST_TARGET) { pass false; }
+    if ((other.w >= LEAST_TARGET) && (other.h >= LEAST_TARGET)) { pass true; }
+    int64:mx = ((x0 + x1) / 2i64) - cx;
+    int64:my = ((y0 + y1) / 2i64) - cy;
+    pass (mx * mx) + (my * my) >= 4i64 * LEAST_TARGET * LEAST_TARGET;
+};
+// Whether so many changed pixels are as many as a line of two pixels around a box with these corners, all in whole logical pixels: 4 w + 4 h - (16 - 4 pi) r
+pub func:is_ring_enough = bool(int64:changed, int64:w, int64:h, int64:radius) pure never fails {
+    pass ((raw size_of(changed)) * 1000i64) >= (4000i64 * ((raw size_of(w)) + (raw size_of(h)))) - (3434i64 * (raw size_of(radius)));
+};
+// A line of two pixels just inside of the edge has less than that, and is enough all the same, for what it is next to. `changed` are pixels of these two rows
+pub func:is_flush_ring = bool(int64:changed, int64:w, int64:h, int64:radius) pure never fails {
+    pass ((raw size_of(changed)) * 1000i64) >= (4000i64 * ((raw size_of(w)) + (raw size_of(h)))) - 16000i64 - (3434i64 * (raw size_of(radius)));
+};

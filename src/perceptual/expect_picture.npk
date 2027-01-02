@@ -1,0 +1,75 @@
+mod:expect_picture;
+
+// Whether the window looks as it should: its last frame next to a golden picture. Only pictures of the processor's are kept, for they are the same on every machine.
+use "../../../npkgui/src/system/os_files.npk".{add_all, WholeFile};
+use "../../../npkgui/src/ui/theme.npk".{ThemeKind};
+use "../contracts/test_errors.npk".*;
+use "../contracts/test_types.npk".*;
+use "../harness/tester.npk".*;
+use "../harness/test_fonts.npk".{fonts_hash};
+use "../store/confined.npk".{read_inside};
+use "../store/picture_files.npk".{PlainPicture, PictureBytes, picture_from, qoi_of};
+use "./frame_diff.npk".{DiffVerdict, tolerance_of, WINDOW};
+use "./golden_store.npk".*;
+use "./heat_picture.npk".{Comparison, compare_all};
+
+func:theme_word = string(Tester->:t) never fails { ThemeKind:k = t.ui.theme.kind; pass is (k == ThemeKind.Light) : "light" : (is (k == ThemeKind.Contrast) : "contrast" : "dark"); };
+func:own_golden = Golden(Tester->:t, string:path, string:why) never fails { pass Golden{ path: string_concat(path, ""), width: t.wide, height: t.high, hash: t.hash, fonts: raw fonts_hash(t), why: string_concat(why, "") }; };
+// The golden picture goes into the .npkreplay, next to what was there instead
+func:remember_wanted = NIL(Tester->:t, PlainPicture->:was) never fails {
+    PictureBytes:q = raw qoi_of(was.pixels[0i64...was.pixels.len], was.width, was.height);
+    drop list_clear(@t.wanted);
+    if (q.good) { drop add_all(@t.wanted, q.bytes[0i64...q.length]); }
+    pass NIL;
+};
+func:judge = NIL(Tester->:t, string:step, string:why) {
+    if (t.config.backend == Backend.Lavapipe) { drop warn(t, `&{step}: pictures of the GPU aren't compared with golden ones`); pass NIL; }
+    if (!t.config.draws || (t.frames == 0i64) || t.dirty) { drop blame(t, "golden", `&{step}: the window has changed since its last frame, so there is no picture of it. settle() or pump() makes one`); fail ETuiExpected; }
+    string:path = raw golden_name(t.suite, t.test, step, t.ui.scale_120, raw theme_word(t));
+    if (string_bytes(path).len == 0i64) { drop blame(t, "path", `"&{step}" has to be letters, digits, -, . and _, for it names a file`); fail ETuiPath; }
+    drop add_all(@t.asked, string_bytes(path));
+    drop list_push(@t.asked, 10u8);
+    Manifest:m = raw read_manifest(t.folder);
+    if (!m.good) { drop blame(t, "golden", `&{t.folder}/&{MANIFEST} has a line that isn't one of it`); fail ETuiGoldenMissing; }
+    int64:k = raw find_golden(@m, string_bytes(path));
+    if (k >= 0i64) { if ((m.lines[k].hash == t.hash) && (m.lines[k].width == t.wide) && (m.lines[k].height == t.high)) { drop drop_pending(t.folder, path); pass NIL; } }
+    Golden:now = raw own_golden(t, path, why);
+    if (k < 0i64) {
+        if (!(raw put_pending(t.folder, @now, t.pixels[0i64...t.pixels.len]))) { drop blame(t, "path", `&{t.folder}/&{PENDING}&{path} can't be written`); fail ETuiPath; }
+        if (t.updates) { pass NIL; }
+        drop blame(t, "golden-missing", `&{step}: there is no golden picture yet. What the window looks like is in &{t.folder}/&{PENDING}&{path}; "goldens accept" takes it`);
+        fail ETuiGoldenMissing;
+    }
+    WholeFile:f = raw read_inside(t.folder, path, 268435456i64);
+    PlainPicture:was = raw picture_from(f.bytes[0i64...f.bytes.len]);
+    Comparison:c = raw compare_all(was.pixels[0i64...was.pixels.len], was.width, was.height, t.pixels[0i64...t.pixels.len], t.wide, t.high, raw tolerance_of(Profile.Tolerant));
+    DiffVerdict:v = c.verdict;
+    if (f.good && was.good && v.same && (string_bytes(why).len > 0i64)) { drop drop_pending(t.folder, path); pass NIL; }
+    bool:there = f.good && was.good;
+    drop drop_pending(t.folder, path);
+    bool:kept = raw put_pending(t.folder, @now, t.pixels[0i64...t.pixels.len]);
+    if (kept && there) { kept = raw put_heat(t.folder, path, @c.heat); }
+    if (!kept) { drop blame(t, "path", `&{t.folder}/&{PENDING}&{path} can't be written`); fail ETuiPath; }
+    if (t.updates) { pass NIL; }
+    if (!there) {
+        drop blame(t, "golden-missing", `&{step} looks different, and nobody can say where: &{t.folder}/&{path} isn't there, is a link, or isn't a picture, and the list says that it is one. What the window looks like is in &{t.folder}/&{PENDING}&{path}`);
+        fail ETuiGoldenMissing;
+    }
+    drop remember_wanted(t, @was);
+    if ((was.width != t.wide) || (was.height != t.high)) { drop blame(t, "golden", `&{step}: the picture is &{t.wide} x &{t.high}, and should be &{was.width} x &{was.height}`); }
+    else {
+        drop blame(t, "golden", `&{step} looks different: &{v.different} pixels, in &{v.changed} of &{v.tiles} tiles; &{v.wrong} of them so that an eye sees it, and &{v.smooth} on edges that are only smoothed in another way`);
+        if (v.crowd > 0i64) { drop say(t, `    most of them, &{v.crowd} of 64, in the square of 8 x 8 at &{v.worst_x}, &{v.worst_y}`); }
+    }
+    if (m.lines[k].fonts != now.fonts) { drop say(t, "    it was made with other fonts, so that all golden pictures are out of date"); }
+    drop say(t, `    both next to each other: &{t.folder}/&{raw heat_name(path)}`);
+    fail ETuiGoldenMismatch;
+};
+// Every pixel as in the golden picture of this name
+pub func:expect_picture = NIL(Tester->:t, string:step) { relay judge(t, step, ""); pass NIL; };
+// So that an eye sees no difference. `why` says what makes an exact picture impossible, and is in the list, too
+pub func:expect_picture_near = NIL(Tester->:t, string:step, string:why) {
+    if (string_bytes(why).len < 8i64) { drop blame(t, "waiver", `&{step}: why every pixel can't be the same has to be said`); fail ETuiWaiver; }
+    relay judge(t, step, why);
+    pass NIL;
+};

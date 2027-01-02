@@ -7,11 +7,11 @@
 [project]
 name        = "npktest_ui"
 version     = "0.1.0"
-description = "FakeAsync headless FB + lavapipe UI test driver, YIQ + Vysniauskas AA differ, WCAG 2.2 & QOI+LZ4 shrinker"
+description = "Tests for windows without a screen: a clock of their own, golden pictures, rules of accessibility, random use and recordings of failures"
 authors     = ["Randy"]
 target      = "library"
 
-# `entry` is the Phase-0 seed until the first work package that lands real source replaces it: an entry must exist.
+# An entry has to be a program, and a library has none but its seed.
 [build]
 entry     = "src/seed/npktest_ui_seed.npk"
 output    = "build/npktest_ui_seed"
@@ -29,15 +29,12 @@ lld-flags     = ["-static"]
 
 # EMPTY ON PURPOSE. The compiler parses this table but resolves nothing from it yet, and its form is `{ path, version }`,
 # never a git URL (BUILD_REFERENCE.md section 1). This package depends on, and must be built after:
-#   npkgui
-#   npkrender-scene
-#   npkrender-fb
-#   npkrender-gpu and npkvulkan (linked through npkrender-scene; no function of either is called from here)
-#   npkbus      (the AT-SPI numbering and node types of PORT-BUS-09 only; no bus connection)
-#   npkimg
-#   npkcompress (LZ4 frame and XXH64, for .npkreplay and the golden manifest)
-# It does not depend on npkvideo, npkdocview, npkterm or npkaudio: those repositories use this harness for their
-# own widget tests, so it must be buildable as soon as npkgui is (blueprint section 2.3).
+#   npkgui          (windows, their trees for screen readers, text, and how a frame is drawn)
+#   npkrender-scene (the renderers, one with the processor and one with Vulkan)
+#   npkimg          (PNG and QOI)
+#   npkcompress     (LZ4 and XXH64, for recordings and golden pictures)
+# and on what these need themselves. It knows neither npkvideo nor npkdocview, npkterm or npkaudio: they can test
+# their own widgets with it (blueprint section 2.3).
 [dependencies]
 
 # Compile, link, run, exit 0. Add a table for each suite as its directory gets its first test, not before.
@@ -45,3 +42,18 @@ lld-flags     = ["-static"]
 name  = "seed"
 stage = "program"
 path  = "src/seed"
+
+[[test]]
+name  = "suites"
+stage = "program"
+path  = "tests"
+
+# Same solver build and deterministic profile as the Nitpick toolchain.
+[verify]
+z3         = true
+z3-version = "4.16.0"
+z3-sha256  = "9a1657b3169fc8e60f1447ab11c0f26c3bae915b020485f19c8e4138c069bc3c"
+z3-options = ["smt.random_seed=0", "sat.random_seed=0", "rlimit=20000000", "lp.dio=false"]
+
+[verify.nikos]
+domain = "var-pack-dbm-congruence"

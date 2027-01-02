@@ -1,0 +1,110 @@
+mod:frame_rules;
+
+// The rules of accessibility that are looked at in every frame, for they need nothing but what is in the window: each thing that can be used says what it is and what it is called, the focus is somewhere that can have it, and a pointer can hit what it has to.
+use "../../../npkgui/src/system/os_files.npk".{same_text};
+use "../../../npkgui/src/ui/events.npk".{Role};
+use "../../../npkgui/src/ui/ui.npk".{Ui, UiNode, TITLE_BAR, CLICKS, FOCUSES, DRAGS, OFF, HIDES, NO_STOP, NO_HITS, node_of_key};
+use "../contracts/test_errors.npk".*;
+use "../contracts/test_types.npk".*;
+use "../harness/tester.npk".*;
+use "./targets.npk".*;
+
+pub fixed string:RULE_NAME = "name-role";       // WCAG 4.1.2
+pub fixed string:RULE_TARGET = "target-size";   // 2.5.8, and 2.5.5 for AAA
+func:lower = int64(int64:a, int64:b) pure never fails { pass is (a < b) : a : b; };
+func:higher = int64(int64:a, int64:b) pure never fails { pass is (a > b) : a : b; };
+// What can be seen of a box
+pub func:seen_part = HitArea(UiNode->:n) never fails {
+    int64:x0 = raw higher(n.x, n.seen.x0);
+    int64:y0 = raw higher(n.y, n.seen.y0);
+    pass HitArea{ x: x0, y: y0, w: (raw lower(n.x + n.width, n.seen.x1)) - x0, h: (raw lower(n.y + n.height, n.seen.y1)) - y0 };
+};
+func:is_blank = bool(fixed uint8[]:b) never fails { int64:i = 0i64; while (i < b.len) decreases (b.len - i) { if ((b[i] > 32u8) && (b[i] != 127u8)) { pass false; } i = i + 1i64; } pass true; };
+pub func:node_waived = bool(Tester->:t, string:rule, int64:node) never fails {
+    UiNode:n = t.ui.nodes[node];
+    List<uint8>:name = raw list_init::<uint8>(n.name_to - n.name_from + 1i64);
+    int64:i = n.name_from;
+    while (i < n.name_to) decreases (n.name_to - i) { drop list_push(@name, t.ui.words[i]); i = i + 1i64; }
+    pass (raw is_waived(t, rule, name[0i64...name.count]));
+};
+// The layer from which on things can be used: a dialog that waits for an answer is above everything else, and what is below it is only a picture as long as that lasts
+pub func:live_layer = int64(Ui->:ui) never fails { int64:l = ui.layers.count - 1i64; while (l > 0i64) decreases l { if (ui.layers[l].modal) { pass l; } l = l - 1i64; } pass 0i64; };
+func:look_at_names = bool(Tester->:t) never fails {
+    int64:live = raw live_layer(@t.ui);
+    bool:good = true;
+    int64:i = 0i64;
+    while (i < t.ui.nodes.count) decreases (t.ui.nodes.count - i) {
+        UiNode:n = t.ui.nodes[i];
+        bool:used = (n.layer >= live) && (((n.flags & CLICKS) != 0i64) || (((n.flags & FOCUSES) != 0i64) && ((n.flags & NO_STOP) == 0i64)));
+        if (used && (n.width > 0i64)) {
+            if (n.role == Role.None) {
+                if (!(raw node_waived(t, RULE_NAME, i))) { drop blame(t, RULE_NAME, `&{RULE_NAME} (4.1.2): something that can be used, &{raw where_of(t, i)}, doesn't say what it is, in &{raw called(t, raw around(t, i))}`); good = false; }
+            }
+            else if (raw is_blank(t.ui.words[n.name_from...n.name_to])) {
+                if (!(raw node_waived(t, RULE_NAME, i))) { drop blame(t, RULE_NAME, `&{RULE_NAME} (4.1.2): &{raw called(t, i)}, &{raw where_of(t, i)}, has no name, in &{raw called(t, raw around(t, i))}`); good = false; }
+            }
+        }
+        i = i + 1i64;
+    }
+    if (t.ui.focus != 0i64) {
+        int64:f = raw node_of_key(@t.ui, t.ui.focus);
+        if (f >= 0i64) { if ((t.ui.nodes[f].flags & FOCUSES) == 0i64) { drop blame(t, RULE_NAME, `&{RULE_NAME} (4.1.2): &{raw called(t, f)} has the focus, and can't have it`); good = false; } }
+    }
+    pass good;
+};
+// What it is in, as a screen reader knows it
+pub func:around = int64(Tester->:t, int64:node) never fails {
+    int64:k = t.ui.nodes[node].parent;
+    while (k >= 0i64) decreases (k + 1i64) { if (t.ui.nodes[k].role != Role.None) { pass k; } k = t.ui.nodes[k].parent; }
+    pass -1i64;
+};
+func:is_target = bool(UiNode->:n) never fails { pass ((n.flags & (CLICKS | DRAGS)) != 0i64) && ((n.flags & (OFF | HIDES | NO_HITS)) == 0i64); };
+// A link in a text has the height of its line (the inline exception)
+func:is_inline = bool(Ui->:ui, UiNode->:n) never fails { if ((n.role != Role.Link) || (n.parent < 0i64)) { pass false; } Role:r = ui.nodes[n.parent].role; pass (r == Role.Document) || (r == Role.Label); };
+// It can have the focus itself, or what it is in can
+pub func:has_keys = bool(Ui->:ui, UiNode->:n) never fails { if ((n.flags & FOCUSES) != 0i64) { pass true; } int64:k = n.parent; while (k >= 0i64) decreases (k + 1i64) { if ((ui.nodes[k].flags & FOCUSES) != 0i64) { pass true; } k = ui.nodes[k].parent; } pass false; };
+// The bar above a window is the toolkit's and not the program's, as that of a browser is: 2.5.5 leaves out what the author of a page doesn't decide
+pub func:is_of_frame = bool(Ui->:ui, UiNode->:n) never fails { int64:k = n.parent; while (k >= 0i64) decreases (k + 1i64) { if ((ui.nodes[k].flags & TITLE_BAR) != 0i64) { pass true; } k = ui.nodes[k].parent; } pass false; };
+func:look_at_targets = bool(Tester->:t) never fails {
+    int64:live = raw live_layer(@t.ui);
+    int64:least = is (t.config.level == WcagLevel.AAA) : LARGE_TARGET : LEAST_TARGET;
+    List<int64>:all = raw list_init::<int64>(64i64);
+    List<HitArea>:areas = raw list_init::<HitArea>(64i64);
+    int64:i = 0i64;
+    while (i < t.ui.nodes.count) decreases (t.ui.nodes.count - i) {
+        UiNode:n = t.ui.nodes[i];
+        if ((n.layer >= live) && (raw is_target(@n))) { HitArea:a = raw seen_part(@n); if ((a.w > 0i64) && (a.h > 0i64)) { drop list_push(@all, i); drop list_push(@areas, a); } }
+        i = i + 1i64;
+    }
+    bool:good = true;
+    i = 0i64;
+    while (i < all.count) decreases (all.count - i) {
+        UiNode:n = t.ui.nodes[all[i]];
+        // What is cut by the edge of a list can be scrolled to
+        HitArea:whole = HitArea{ x: n.x, y: n.y, w: n.width, h: n.height };
+        if (!(raw is_large_enough(whole, least)) && !(raw is_inline(@t.ui, @n))) {
+            int64:k = 0i64;
+            int64:near = -1i64;
+            while ((k < all.count) && (near < 0i64)) decreases (all.count - k) { if ((k != i) && (t.ui.nodes[all[k]].layer == n.layer)) { if (!(raw keeps_distance(whole, areas[k]))) { near = all[k]; } } k = k + 1i64; }
+            bool:wrong = (near >= 0i64) || ((t.config.level == WcagLevel.AAA) && !(raw is_of_frame(@t.ui, @n)));
+            if (wrong) { wrong = !(raw node_waived(t, RULE_TARGET, all[i])); }
+            if (wrong) {
+                string:why = is (near >= 0i64) : `, and too near to &{raw called(t, near)}, &{raw where_of(t, near)}` : "";
+                string:who = `&{RULE_TARGET} (&{is (t.config.level == WcagLevel.AAA) : "2.5.5" : "2.5.8"}): &{raw called(t, all[i])}, `;
+                string:line = `&{who}&{raw where_of(t, all[i])}, is smaller than &{least >> 6i64} x &{least >> 6i64}&{why}`;
+                // What lies between two panes is thin on every desktop, and there is no room around it. Who can't catch it has the keyboard. It is said once for each of them, whatever size it has later
+                if ((n.role == Role.Separator) && (raw has_keys(@t.ui, @n))) { if (!(raw is_warned(t, who))) { drop warn(t, line); } }
+                else { drop blame(t, RULE_TARGET, line); good = false; }
+            }
+        }
+        i = i + 1i64;
+    }
+    pass good;
+};
+pub func:look_at_rules = NIL(Tester->:t) {
+    drop look_around(t);
+    bool:names = raw look_at_names(t);
+    bool:targets = raw look_at_targets(t);
+    if (!names || !targets) { fail ETuiViolation; }
+    pass NIL;
+};

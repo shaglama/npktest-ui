@@ -1,0 +1,97 @@
+mod:options;
+
+// What a suite is told on its command line.
+use "../../../npkgui/src/system/os_files.npk".{same_text, own_value};
+use "../contracts/test_types.npk".*;
+use "../store/words.npk".*;
+
+pub struct:Options = {
+    bool:good; string:trouble;                  // what nobody understands
+    bool:help; bool:lists;
+    string:pattern;                             // the tests whose names are like this, in which * stands for anything
+    int64:shard; int64:shards;
+    int64:jobs; int64:timeout_ms;
+    bool:seeded; uint64:seed;
+    Backend:backend; WcagLevel:level;
+    bool:updates; bool:keeps_frames; bool:no_skips; bool:plain; bool:orphans; // `plain`: a report without times
+    string:goldens; string:results; string:junit; string:json; string:watch;
+    bool:here;                                  // all tests in this process, as for a debugger
+    string:only;                                // one test, and what came of it in the words of the runner: what it gives to its own processes
+};
+pub fixed string:HELP = "--list                     the names of all tests\n--filter=PATTERN           only tests with names like this: * stands for anything\n--shard=I/N                part I of N, from 0; all parts together are all tests\n--jobs=N                   so many at the same time\n--timeout-ms=N             real time for each test (60000)\n--seed=HEX                 for everything random\n--backend=fb|lavapipe|both what draws\n--wcag=aa|aaa              the level of the rules\n--goldens=FOLDER           where golden pictures are (goldens)\n--update-goldens           takes what the tests draw as the new golden pictures; not where CI is set\n--orphans                  golden pictures of this suite that no test asks for\n--results=FOLDER           where failures are written to (test-results)\n--record-frames            every picture goes into the .npkreplay\n--junit=FILE --json=FILE   a summary for other programs\n--deterministic-report     no times in what is written\n--no-skips                 what is left out counts as trouble: exit 3\n--watch=SOCKET             shows each picture to who connects there; with --here\n--here                     all tests in one process\n";
+func:no_options = Options() never fails {
+    pass Options{ good: true, trouble: "", help: false, lists: false, pattern: "*", shard: 0i64, shards: 1i64, jobs: 0i64, timeout_ms: 60000i64, seeded: false, seed: 1u64, backend: Backend.Processor, level: WcagLevel.AA, updates: false, keeps_frames: false, no_skips: false,
+                  plain: false, orphans: false, goldens: "goldens", results: "test-results", junit: "", json: "", watch: "", here: false, only: "" };
+};
+func:refuse = NIL(Options->:o, string:why) never fails { if (o.good) { o.good = false; o.trouble = string_concat(why, ""); } pass NIL; };
+// The value of `--name=VALUE`, when the argument is one of those
+struct:Value = { bool:is_it; List<uint8>:bytes; };
+func:value_of = Value(fixed uint8[]:arg, string:name) never fails {
+    string:front = `--&{name}=`;
+    if (!(raw begins_with(arg, string_bytes(front)))) { pass Value{ is_it: false, bytes: raw list_init::<uint8>(1i64) }; }
+    pass Value{ is_it: true, bytes: raw copied(arg[string_bytes(front).len...arg.len]) };
+};
+func:is_word = bool(Value->:v, string:w) never fails { pass (raw same_text(v.bytes[0i64...v.bytes.count], string_bytes(w))); };
+func:text_in = string(Value->:v) never fails { pass (raw owned(v.bytes[0i64...v.bytes.count])); };
+func:count_in = int64(Options->:o, Value->:v, string:what, int64:least, int64:most) never fails {
+    Number:n = raw number_of(v.bytes[0i64...v.bytes.count]);
+    if (!n.good || (n.value < least) || (n.value > most)) { drop refuse(o, `&{what} is a number from &{least} to &{most}`); pass least; }
+    pass n.value;
+};
+func:read_shard = NIL(Options->:o, Value->:v) never fails {
+    int64:k = 0i64;
+    while (k < v.bytes.count) decreases (v.bytes.count - k) { if (v.bytes[k] == 47u8) { break; } k = k + 1i64; }
+    if (k >= v.bytes.count) { drop refuse(o, "--shard is I/N"); pass NIL; }
+    Number:i = raw number_of(v.bytes[0i64...k]);
+    Number:n = raw number_of(v.bytes[(k + 1i64)...v.bytes.count]);
+    if (!i.good || !n.good || (n.value < 1i64) || (i.value < 0i64) || (i.value >= n.value)) { drop refuse(o, "--shard=I/N has an I from 0 to N - 1"); pass NIL; }
+    o.shard = i.value;
+    o.shards = n.value;
+    pass NIL;
+};
+func:read_value = bool(Options->:o, fixed uint8[]:a) never fails {
+    Value:v = raw value_of(a, "filter"); if (v.is_it) { o.pattern = raw text_in(@v); pass true; }
+    v = raw value_of(a, "shard"); if (v.is_it) { drop read_shard(o, @v); pass true; }
+    v = raw value_of(a, "jobs"); if (v.is_it) { o.jobs = raw count_in(o, @v, "--jobs", 1i64, 256i64); pass true; }
+    v = raw value_of(a, "timeout-ms"); if (v.is_it) { o.timeout_ms = raw count_in(o, @v, "--timeout-ms", 1i64, 86400000i64); pass true; }
+    v = raw value_of(a, "seed"); if (v.is_it) { HexNumber:h = raw number_of_hex(v.bytes[0i64...v.bytes.count]); if (!h.good) { drop refuse(o, "--seed is a number of 1 to 16 digits in base 16"); } o.seed = h.value; o.seeded = true; pass true; }
+    v = raw value_of(a, "backend");
+    if (v.is_it) { if (raw is_word(@v, "fb")) { o.backend = Backend.Processor; } else if (raw is_word(@v, "lavapipe")) { o.backend = Backend.Lavapipe; } else if (raw is_word(@v, "both")) { o.backend = Backend.Both; } else { drop refuse(o, "--backend is fb, lavapipe or both"); } pass true; }
+    v = raw value_of(a, "wcag"); if (v.is_it) { if (raw is_word(@v, "aa")) { o.level = WcagLevel.AA; } else if (raw is_word(@v, "aaa")) { o.level = WcagLevel.AAA; } else { drop refuse(o, "--wcag is aa or aaa"); } pass true; }
+    v = raw value_of(a, "goldens"); if (v.is_it) { o.goldens = raw text_in(@v); pass true; }
+    v = raw value_of(a, "results"); if (v.is_it) { o.results = raw text_in(@v); pass true; }
+    v = raw value_of(a, "junit"); if (v.is_it) { o.junit = raw text_in(@v); pass true; }
+    v = raw value_of(a, "json"); if (v.is_it) { o.json = raw text_in(@v); pass true; }
+    v = raw value_of(a, "watch"); if (v.is_it) { o.watch = raw text_in(@v); pass true; }
+    v = raw value_of(a, "only"); if (v.is_it) { o.only = raw text_in(@v); pass true; }
+    pass false;
+};
+func:read_switch = bool(Options->:o, fixed uint8[]:a) never fails {
+    if (raw same_text(a, string_bytes("--list"))) { o.lists = true; pass true; }
+    if ((raw same_text(a, string_bytes("--help"))) || (raw same_text(a, string_bytes("-h")))) { o.help = true; pass true; }
+    if (raw same_text(a, string_bytes("--update-goldens"))) { o.updates = true; pass true; }
+    if (raw same_text(a, string_bytes("--record-frames"))) { o.keeps_frames = true; pass true; }
+    if (raw same_text(a, string_bytes("--no-skips"))) { o.no_skips = true; pass true; }
+    if (raw same_text(a, string_bytes("--deterministic-report"))) { o.plain = true; pass true; }
+    if (raw same_text(a, string_bytes("--orphans"))) { o.orphans = true; pass true; }
+    if (raw same_text(a, string_bytes("--here"))) { o.here = true; pass true; }
+    pass false;
+};
+func:copied_arg = List<uint8>(cstring:a) never fails { string:s = string_concat(string_from_bytes(a.ptr, a.len), ""); pass (raw copied(string_bytes(s))); };
+pub func:read_options = Options(cstring[]:args) never fails {
+    Options:o = raw no_options();
+    int64:i = 1i64;
+    while (i < args.len) decreases (args.len - i) {
+        List<uint8>:a = raw copied_arg(args[i]);
+        i = i + 1i64;
+        if (raw read_switch(@o, a[0i64...a.count])) { continue; }
+        if (raw read_value(@o, a[0i64...a.count])) { continue; }
+        string:s = raw owned(a[0i64...a.count]);
+        drop refuse(@o, `"&{s}" isn't an option. --help says which there are`);
+    }
+    string:ci = raw own_value("CI");
+    if (o.updates && (string_bytes(ci).len > 0i64)) { drop refuse(@o, "--update-goldens isn't for CI: nobody would look at the pictures"); }
+    if ((string_bytes(o.watch).len > 0i64) && !o.here && (string_bytes(o.only).len == 0i64)) { drop refuse(@o, "--watch goes with --here"); }
+    if (o.orphans && ((o.shards > 1i64) || !(raw same_text(string_bytes(o.pattern), string_bytes("*"))))) { drop refuse(@o, "--orphans needs all tests: not with --filter or --shard"); }
+    pass move(o);
+};

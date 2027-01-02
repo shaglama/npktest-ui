@@ -1,0 +1,28 @@
+mod:random;
+
+// Numbers that look random and are the same for the same seed: xoshiro256** by Blackman and Vigna, whose state splitmix64 makes from one number.
+pub struct:Random = { uint64:a; uint64:b; uint64:c; uint64:d; };
+func:turned = uint64(uint64:v, uint64:n) pure never fails { pass (v << n) | (v >> (64u64 - n)); };
+fixed uint64:FIRST = (0BF58476Dhexu64 << 32u64) | 01CE4E5B9hexu64;
+fixed uint64:SECOND = (094D049BBhexu64 << 32u64) | 0133111EBhexu64;
+fixed uint64:STEP = (09E3779B9hexu64 << 32u64) | 07F4A7C15hexu64;
+func:split = uint64(uint64:z) pure never fails {
+    uint64:y = (z ^ (z >> 30u64)) *% FIRST;
+    uint64:x = (y ^ (y >> 27u64)) *% SECOND;
+    pass x ^ (x >> 31u64);
+};
+pub func:random = Random(uint64:seed) never fails { pass Random{ a: raw split(seed +% STEP), b: raw split(seed +% (STEP *% 2u64)), c: raw split(seed +% (STEP *% 3u64)), d: raw split(seed +% (STEP *% 4u64)) }; };
+pub func:next_random = uint64(Random->:r) never fails {
+    uint64:out = (raw turned(r.b *% 5u64, 7u64)) *% 9u64;
+    uint64:t = r.b << 17u64;
+    r.c = r.c ^ r.a;
+    r.d = r.d ^ r.b;
+    r.b = r.b ^ r.c;
+    r.a = r.a ^ r.d;
+    r.c = r.c ^ t;
+    r.d = raw turned(r.d, 45u64);
+    pass out;
+};
+// From 0 to n - 1
+pub func:below = int64(Random->:r, int64:n) never fails { if (n <= 1i64) { discard(raw next_random(r)); pass 0i64; } pass ((raw next_random(r)) >> 1u64) =>! int64 % n; };
+pub func:between = int64(Random->:r, int64:least, int64:most) never fails { int64:n = raw below(r, (most - least) + 1i64); pass least + n; };

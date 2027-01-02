@@ -1,0 +1,323 @@
+mod:runner;
+
+// Runs the tests of a suite, several at the same time. Each one has a process of its own: this program once more, with --only=NAME. What it says at its end is read from its output, and one that ends without saying anything has crashed.
+use "../../../nitpick/lib/nproc.npk".{Proc, ProcArgs, args_init, args_push, args_push_cstring, args_free, proc_spawn, proc_reap};
+use "../../../npkcompress/src/checksum/xxhash.npk".{xxh64};
+use "../../../npkgui/src/system/os_files.npk".{add_all, answer_of, same_text, write_whole};
+use "../contracts/test_types.npk".*;
+use "../fuzz_replay/watch.npk".{open_door, close_door, show_all};
+use "../harness/tester.npk".*;
+use "../perceptual/golden_store.npk".{accept_goldens, Accepted, read_manifest, Manifest, orphans};
+use "../store/words.npk".*;
+use "./options.npk".*;
+use "./suite.npk".*;
+use "./summary.npk".*;
+
+fixed int64:SYS_READ = 0i64;
+fixed int64:SYS_POLL = 7i64;
+fixed int64:SYS_PRCTL = 157i64;
+fixed int64:SYS_AFFINITY = 204i64;
+fixed int64:SYS_WAITID = 247i64;
+fixed int64:MOST_OUTPUT = 16777216i64;
+pub fixed int64:EXIT_GOOD = 0i64;
+pub fixed int64:EXIT_FAILED = 1i64;
+pub fixed int64:EXIT_USAGE = 2i64;
+pub fixed int64:EXIT_SKIPPED = 3i64;
+
+// --- One process
+struct:Job = { int64:which; List<Proc>:proc; List<uint8>:out; List<uint8>:err; int64:began_ns; };      // `proc` has one, or none when this place is free
+func:free_job = Job() never fails { pass Job{ which: -1i64, proc: raw list_init::<Proc>(1i64), out: raw list_init::<uint8>(1i64), err: raw list_init::<uint8>(1i64), began_ns: 0i64 }; };
+func:spawn_test = Proc(cstring[]:args, string:test) {
+    ProcArgs:a = raw args_init();
+    defer { drop args_free(@a); }
+    int64:i = 0i64;
+    while (i < args.len) decreases (args.len - i) { relay args_push_cstring(@a, args[i]); i = i + 1i64; }
+    relay args_push(@a, `--only=&{test}`);
+    ProcArgs:e = raw args_init();
+    defer { drop args_free(@e); }
+    cstring[]:all = environ();
+    i = 0i64;
+    while (i < all.len) decreases (all.len - i) { relay args_push_cstring(@e, all[i]); i = i + 1i64; }
+    Path:own = relay path_parse("/proc/self/exe");
+    pass (relay proc_spawn(own, @a, @e));
+};
+func:begin_job = bool(Job->:j, cstring[]:args, int64:which, string:test) never fails {
+    j.which = which;
+    drop list_clear(@j.out); drop list_clear(@j.err);
+    j.began_ns = mono_now();
+    Result<Proc>:p = spawn_test(args, test);
+    if (p.is_error) { pass false; }
+    drop list_push(@j.proc, move(p.value));
+    pass true;
+};
+// What is there just now. More than 16 MiB isn't kept, but it is read, so that the program can go on
+func:drain = NIL(int64:file, List<uint8>->:into) never fails {
+    buffer:b = buffer_new(65536i64);
+    while (true) unbounded {
+        int64:n = raw answer_of(sys(SYS_READ, file, b[0i64...65536i64].ptr, 65536i64));
+        if (n <= 0i64) { break; }
+        if (into.count < MOST_OUTPUT) { drop add_all(into, b[0i64...n]); }
+    }
+    pass NIL;
+};
+func:out_of = int64(Job->:j) never fails { pass (j.proc[0i64].out.value) => int64; };
+func:err_of = int64(Job->:j) never fails { pass (j.proc[0i64].err.value) => int64; };
+func:handle_of = int64(Job->:j) never fails { pass (j.proc[0i64].pidfd.value) => int64; };
+func:drain_both = NIL(Job->:j) never fails { drop drain(raw out_of(j), @j.out); drop drain(raw err_of(j), @j.err); pass NIL; };
+// How it has ended, in words, once it has
+func:how_it_ended = string(Job->:j) never fails {
+    buffer:b = buffer_new(128i64);
+    if ((raw answer_of(sys(SYS_WAITID, 3i64, raw handle_of(j), b[0i64...128i64].ptr, 4i64, 0i64))) < 0i64) { pass "it has ended, and nobody knows how"; }
+    int64:code = b[8i64] => int64;
+    int64:status = (b[24i64] => int64) | ((b[25i64] => int64) << 8i64);
+    pass is (code == 1i64) : `it ended with code &{status} before the test was over` : `signal &{status} has ended it`;
+};
+func:let_go = NIL(Job->:j) never fails { if (j.proc.count > 0i64) { drop proc_reap(@j.proc[0i64]); drop list_clear(@j.proc); } j.which = -1i64; pass NIL; };
+struct:Poller = { buffer:b; int64:n; };
+func:watch_file = NIL(Poller->:p, int64:file) never fails {
+    int64:at = 8i64 * p.n;
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { p.b[at + i] = ((file >> (8i64 * i)) & 255i64) =>! uint8; p.b[at + 4i64 + i] = 0u8; i = i + 1i64; }
+    p.b[at + 4i64] = 1u8;
+    p.n = p.n + 1i64;
+    pass NIL;
+};
+func:has_ended = bool(int64:handle) never fails {
+    Poller:p = Poller{ b: buffer_new(8i64), n: 0i64 };
+    drop watch_file(@p, handle);
+    pass (raw answer_of(sys(SYS_POLL, p.b[0i64...8i64].ptr, 1i64, 0i64))) > 0i64;
+};
+// Until something has happened, or one of them has had its time
+func:wait_for_any = NIL(List<Job>->:jobs, int64:timeout_ms) never fails {
+    Poller:p = Poller{ b: buffer_new(24i64 * (jobs.count + 1i64)), n: 0i64 };
+    int64:now = mono_now();
+    int64:least = 1000i64;
+    int64:i = 0i64;
+    while (i < jobs.count) decreases (jobs.count - i) {
+        Job->:j = @(<-jobs)[i];
+        i = i + 1i64;
+        if (j.proc.count == 0i64) { continue; }
+        drop watch_file(@p, raw out_of(j)); drop watch_file(@p, raw err_of(j)); drop watch_file(@p, raw handle_of(j));
+        int64:left = timeout_ms - ((now - j.began_ns) / 1000000i64);
+        if (left < least) { least = is (left < 0i64) : 0i64 : left + 1i64; }
+    }
+    if (p.n == 0i64) { pass NIL; }
+    discard(raw answer_of(sys(SYS_POLL, p.b[0i64...p.b.len].ptr, p.n, least)));
+    pass NIL;
+};
+func:finish_job = NIL(Job->:j, Outcome->:o, int64:timeout_ms, bool:late) never fails {
+    drop drain_both(j);
+    o.real_ms = (mono_now() - j.began_ns) / 1000000i64;
+    bool:said = raw read_outcome(o, j.out[0i64...j.out.count]);
+    string:line = is (late) : `it wasn't over after &{timeout_ms} ms, and was ended` : raw how_it_ended(j);
+    if (late || !said) {
+        o.ending = is (late) : Ending.TimedOut : Ending.Crashed;
+        drop list_clear(@o.said);
+        drop add_all(@o.said, string_bytes(line));
+        drop list_push(@o.said, 10u8);
+    }
+    drop add_all(@o.printed, j.err[0i64...j.err.count]);
+    drop let_go(j);
+    pass NIL;
+};
+
+// --- What is told while it goes on. In the order of the suite, so that it is the same however many there are at the same time
+func:put = NIL(List<uint8>->:o, string:s) never fails { drop add_all(o, string_bytes(s)); pass NIL; };
+// Lines with eight spaces before each. Control characters can't change what a terminal shows
+func:put_indented = NIL(List<uint8>->:o, fixed uint8[]:b) never fails {
+    bool:fresh = true;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (fresh) { drop put(o, "        "); fresh = false; }
+        if (b[i] == 10u8) { drop list_push(o, 10u8); fresh = true; } else { drop list_push(o, is (raw is_control(b, i)) : 32u8 : b[i]); }
+        i = i + 1i64;
+    }
+    if (!fresh) { drop list_push(o, 10u8); }
+    pass NIL;
+};
+fixed string[5]:SIGNS = ["ok        ", "FAILED    ", "skipped   ", "CRASHED   ", "TIMED OUT "];
+func:tell_one = NIL(Outcome->:q, bool:plain) never fails {
+    List<uint8>:o = raw list_init::<uint8>(256i64);
+    drop put(@o, SIGNS[q.ending =>! int64]);
+    drop put(@o, q.test);
+    if (!plain) { string:ms = `  &{q.real_ms} ms`; drop put(@o, ms); }
+    drop put(@o, "\n");
+    if (q.ending != Ending.Passed) { drop put_indented(@o, q.said[0i64...q.said.count]); }
+    if (q.warned.count > 0i64) { drop put(@o, "      noticed:\n"); drop put_indented(@o, q.warned[0i64...q.warned.count]); }
+    if ((q.printed.count > 0i64) && (q.ending != Ending.Passed)) { drop put(@o, "      what it has written:\n"); drop put_indented(@o, q.printed[0i64...(is (q.printed.count > 8192i64) : 8192i64 : q.printed.count)]); }
+    drop print_to(1i64, o[0i64...o.count]);
+    pass NIL;
+};
+func:processors = int64() never fails {
+    buffer:b = buffer_new(128i64);
+    int64:n = raw answer_of(sys(SYS_AFFINITY, 0i64, 128i64, b[0i64...128i64].ptr));
+    int64:c = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { uint8:v = b[i]; int64:k = 0i64; while (k < 8i64) decreases (8i64 - k) { if ((v & 1u8) == 1u8) { c = c + 1i64; } v = v >> 1u8; k = k + 1i64; } i = i + 1i64; }
+    pass is (c < 1i64) : 1i64 : c;
+};
+func:run_apart = NIL(Options->:o, cstring[]:args, List<Outcome>->:all) never fails {
+    int64:places = is (o.jobs > 0i64) : o.jobs : raw processors();
+    if (places > all.count) { places = all.count; }
+    List<Job>:jobs = raw list_init::<Job>(places + 1i64);
+    int64:i = 0i64;
+    while (i < places) decreases (places - i) { drop list_push(@jobs, raw free_job()); i = i + 1i64; }
+    List<bool>:over = raw list_init::<bool>(all.count + 1i64);
+    i = 0i64;
+    while (i < all.count) decreases (all.count - i) { drop list_push(@over, false); i = i + 1i64; }
+    int64:next = 0i64;
+    int64:told = 0i64;
+    while (told < all.count) unbounded {
+        i = 0i64;
+        while (i < jobs.count) decreases (jobs.count - i) {
+            if ((jobs[i].proc.count == 0i64) && (next < all.count)) {
+                string:name = string_concat((<-all)[next].test, "");
+                if (!(raw begin_job(@jobs[i], args, next, name))) { drop add_all(@(<-all)[next].said, string_bytes("no process could be made for it\n")); over[next] = true; }
+                next = next + 1i64;
+            }
+            i = i + 1i64;
+        }
+        drop wait_for_any(@jobs, o.timeout_ms);
+        i = 0i64;
+        while (i < jobs.count) decreases (jobs.count - i) {
+            if (jobs[i].proc.count > 0i64) {
+                int64:which = jobs[i].which;
+                bool:done = raw has_ended(raw handle_of(@jobs[i]));
+                bool:late = !done && ((mono_now() - jobs[i].began_ns) / 1000000i64 >= o.timeout_ms);
+                if (done || late) { drop finish_job(@jobs[i], @(<-all)[which], o.timeout_ms, late); over[which] = true; } else { drop drain_both(@jobs[i]); }
+            }
+            i = i + 1i64;
+        }
+        while (told < all.count) decreases (all.count - told) { if (!over[told]) { break; } drop tell_one(@(<-all)[told], o.plain); told = told + 1i64; }
+    }
+    pass NIL;
+};
+
+// --- All of it
+func:is_in_shard = bool(string:name, Options->:o) never fails { if (o.shards <= 1i64) { pass true; } pass ((raw xxh64(string_bytes(name), 0u64)) % (o.shards =>! uint64)) == (o.shard =>! uint64); };
+// The tests that are asked for. False when two have the same name, or the same one for their files, or one has none
+func:choose = bool(string:names, Options->:o, List<Outcome>->:into) never fails {
+    List<uint8>:b = raw copied(string_bytes(names));
+    List<string>:met = raw list_init::<string>(16i64);
+    int64:at = 0i64;
+    while (at < b.count) decreases (b.count - at) {
+        int64:stop = raw line_stop(b[0i64...b.count], at);
+        if (stop == at) { pass false; }
+        string:name = raw owned(b[at...stop]);
+        string:file = raw file_word(name);
+        int64:i = 0i64;
+        while (i < met.count) decreases (met.count - i) { if (raw same_text(string_bytes(met[i]), string_bytes(file))) { pass false; } i = i + 1i64; }
+        if ((raw is_like(string_bytes(name), string_bytes(o.pattern))) && (raw is_in_shard(name, o))) { drop list_push(into, raw no_outcome(name)); }
+        drop list_push(@met, move(file));
+        at = stop + 1i64;
+    }
+    pass true;
+};
+func:say_line = NIL(string:s) never fails { List<uint8>:o = raw copied(string_bytes(s)); drop list_push(@o, 10u8); drop print_to(1i64, o[0i64...o.count]); pass NIL; };
+func:save_file = bool(string:path, List<uint8>->:b) never fails { if (string_bytes(path).len == 0i64) { pass true; } pass (raw write_whole(string_bytes(path), (<-b)[0i64...b.count], false)); };
+func:list_names = NIL(List<Outcome>->:all) never fails { int64:i = 0i64; while (i < all.count) decreases (all.count - i) { string:s = string_concat((<-all)[i].test, ""); drop say_line(s); i = i + 1i64; } pass NIL; };
+// What no test has asked for. Only a run of all tests can know that
+func:tell_orphans = NIL(Options->:o, string:suite, List<Outcome>->:all) never fails {
+    List<uint8>:asked = raw list_init::<uint8>(256i64);
+    int64:i = 0i64;
+    while (i < all.count) decreases (all.count - i) { Outcome->:q = @(<-all)[i]; drop add_all(@asked, q.asked[0i64...q.asked.count]); i = i + 1i64; }
+    Manifest:m = raw read_manifest(o.goldens);
+    List<string>:l = raw orphans(@m, asked[0i64...asked.count]);
+    string:front = `&{raw file_word(suite)}/`;
+    i = 0i64;
+    while (i < l.count) decreases (l.count - i) { if (raw begins_with(string_bytes(l[i]), string_bytes(front))) { string:s = `no test asks for &{l[i]}`; drop say_line(s); } i = i + 1i64; }
+    pass NIL;
+};
+func:sum_up = int64(Options->:o, string:suite, List<Outcome>->:all, int64:began_ns) never fails {
+    Counts:c = raw count_all(all);
+    bool:taken = true;
+    if (o.updates) {
+        string:mine = `&{raw file_word(suite)}/*`;
+        Accepted:a = raw accept_goldens(o.goldens, mine);
+        string:s = `&{a.count} golden pictures are new&{is (!a.good) : ", and some couldn't be taken" : ""}`;
+        drop say_line(s);
+        taken = a.good;
+    }
+    if (o.orphans) { drop tell_orphans(o, suite, all); }
+    string:time = is (o.plain) : "" : ` in &{(mono_now() - began_ns) / 1000000i64} ms`;
+    string:line = `&{suite}: &{c.passed} passed, &{raw bad_ones(@c)} failed, &{c.skipped} skipped&{time}`;
+    drop say_line(line);
+    List<uint8>:x = raw as_junit(suite, all, o.plain);
+    List<uint8>:y = raw as_json(suite, all, o.plain);
+    bool:written = (raw save_file(o.junit, @x)) && (raw save_file(o.json, @y));
+    if (!written) { drop say_line("the summary can't be written"); pass EXIT_FAILED; }
+    if (!taken || ((raw bad_ones(@c)) > 0i64)) { pass EXIT_FAILED; }
+    pass is (o.no_skips && (c.skipped > 0i64)) : EXIT_SKIPPED : EXIT_GOOD;
+};
+func:is_known = bool(string:names, string:test) never fails {
+    fixed uint8[]:b = string_bytes(names);
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) { int64:stop = raw line_stop(b, at); if (raw same_text(b[at...stop], string_bytes(test))) { pass true; } at = stop + 1i64; }
+    pass false;
+};
+// One test in this process
+async func:run_only<S: Suite> = int64(S->:s, Options->:o, string:names) {
+    if (!(raw is_known(names, o.only))) { string:l = `there is no test "&{o.only}"`; drop say_line(l); pass EXIT_USAGE; }
+    // A runner that is killed takes its tests with it: PR_SET_PDEATHSIG, SIGKILL
+    discard(raw answer_of(sys(SYS_PRCTL, 1i64, 9i64)));
+    Stage:g = raw new_stage(raw stage_config(640i64, 480i64));
+    Tester->:t = raw on_stage(@g);
+    Ending:e = relay (await run_here(s, t, o, o.only));
+    drop tell_runner(t, e);
+    pass is ((e == Ending.Passed) || (e == Ending.Skipped)) : EXIT_GOOD : EXIT_FAILED;
+};
+func:take_outcome = NIL(Tester->:t, Outcome->:q, Ending:e) never fails {
+    q.ending = e;
+    q.frames = t.frames;
+    q.virtual_us = t.now_us;
+    drop add_all(@q.rule, t.rule[0i64...t.rule.count]);
+    drop add_all(@q.said, t.said[0i64...t.said.count]);
+    drop add_all(@q.warned, t.warned[0i64...t.warned.count]);
+    drop add_all(@q.asked, t.asked[0i64...t.asked.count]);
+    pass NIL;
+};
+func:let_watch = bool(Tester->:t, Options->:o) never fails {
+    if (string_bytes(o.watch).len == 0i64) { pass true; }
+    if (!(raw open_door(@t.watch, o.watch))) { string:s = `&{o.watch} can't be made: something is there already, or the folder can't be written to`; drop say_line(s); pass false; }
+    pass true;
+};
+// One after another in this process
+async func:run_together<S: Suite> = bool(S->:s, Options->:o, List<Outcome>->:all) {
+    Stage:g = raw new_stage(raw stage_config(640i64, 480i64));
+    Tester->:t = raw on_stage(@g);
+    if (!(raw let_watch(t, o))) { pass false; }
+    int64:i = 0i64;
+    while (i < all.count) decreases (all.count - i) {
+        string:name = string_concat((<-all)[i].test, "");
+        int64:began = mono_now();
+        t.config = raw stage_config(640i64, 480i64);
+        drop clear_waivers(t);
+        drop show_all(@t.watch, "TEST", string_bytes(name));
+        Ending:e = relay (await run_here(s, t, o, name));
+        if (t.said.count > 0i64) { drop show_all(@t.watch, "SAID", t.said[0i64...t.said.count]); }
+        drop take_outcome(t, @(<-all)[i], e);
+        drop set_time(@(<-all)[i], began);
+        drop tell_one(@(<-all)[i], o.plain);
+        i = i + 1i64;
+    }
+    drop close_door(@t.watch);
+    pass true;
+};
+func:set_time = NIL(Outcome->:q, int64:began) never fails { q.real_ms = (mono_now() - began) / 1000000i64; pass NIL; };
+func:clear_waivers = NIL(Tester->:t) never fails { drop list_clear(@t.waivers); drop list_clear(@t.asked); pass NIL; };
+func:as_code = int32(int64:v) pure never fails { pass v =>! int32; };
+// The whole program of a suite: reads the command line, runs the tests, and says what came of them. The exit code: 0 all is well, 1 something has failed, 2 nobody understands the command line, 3 something was left out and --no-skips was given
+pub async func:run_suite<S: Suite> = int32(S->:s, cstring[]:args) {
+    Options:o = raw read_options(args);
+    string:suite = raw s.name();
+    string:names = raw s.tests();
+    if (o.help) { drop say_line(HELP); pass 0i32; }
+    if (!o.good) { string:l = `&{suite}: &{o.trouble}`; drop say_line(l); pass raw as_code(EXIT_USAGE); }
+    if (string_bytes(o.only).len > 0i64) { int64:code = relay (await run_only(s, @o, names)); pass raw as_code(code); }
+    List<Outcome>:all = raw list_init::<Outcome>(32i64);
+    if (!(raw choose(names, @o, @all))) { drop say_line("two tests have the same name, or one that is the same for a file, or one has none"); pass raw as_code(EXIT_USAGE); }
+    if (o.lists) { drop list_names(@all); pass 0i32; }
+    int64:began = mono_now();
+    if (o.here) { bool:good = relay (await run_together(s, @o, @all)); if (!good) { pass raw as_code(EXIT_USAGE); } } else { drop run_apart(@o, args, @all); }
+    pass (raw as_code(raw sum_up(@o, suite, @all, began)));
+};

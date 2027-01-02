@@ -1,0 +1,305 @@
+mod:t_traces;
+
+// What has happened to a window, once more: as it is, as a scenario, as a file, and made shorter. Gates 17, 19 and 20.
+use "../../npkgui/src/api/npkgui_api.npk".*;
+use "../../npkgui/src/system/os_files.npk".{add_all, same_text, write_whole};
+use "../src/api/npktest_ui_api.npk".*;
+use "../src/fuzz_replay/fuzz.npk".{explain};
+use "../src/fuzz_replay/random.npk".*;
+use "../src/fuzz_replay/shrink.npk".*;
+use "../src/store/words.npk".{owned, copied};
+use "./room.npk".*;
+use "./told.npk".*;
+
+pub fixed string:TRACE_TESTS = "traces: again\ntraces: as a scenario\ntraces: scenarios\ntraces: shorter\ntraces: every seed\ntraces: none and one\ntraces: flaky\ntraces: another trouble\ntraces: budget\ntraces: other pictures\ntraces: version 1\ntraces: nothing wrong\ntraces: reports";
+// A window in which much has happened
+async func:make_story = NIL(Tester->:t, Room->:r) {
+    drop begin(t, r);
+    relay (await settle(t, r));
+    relay click(t, r, raw by_role(Role.Button, "One more"));
+    relay (await pump_us(t, r, 123456i64));
+    drop type_in(t, r, "a b");
+    drop compose(t, r, "に", 3i64);
+    drop commit(t, r, "二");
+    drop resize(t, r, 500i64, 300i64);
+    drop set_scale(t, r, 150i64);
+    relay (await pump(t, r));
+    drop set_theme(t, r, ThemeKind.Light);
+    relay (await audit(t, r));
+    relay hold_key(t, r, "Tab", 700000i64);
+    drop paste_bytes(t, r, string_bytes("\x00\xff\n\"\\"));
+    drop window_focus(t, r, false);
+    relay (await settle(t, r));
+    pass NIL;
+};
+func:same_steps = NIL(Tester->:t, Trace->:was, bool:deeds) {
+    relay expect(t, t.trace.steps.count == was.steps.count, `&{t.trace.steps.count} steps, and there were &{was.steps.count}`);
+    int64:i = 0i64;
+    while (i < was.steps.count) decreases (was.steps.count - i) {
+        UiStep:a = was.steps[i];
+        UiStep:b = t.trace.steps[i];
+        bool:same = (a.kind == b.kind) && (!deeds || (a.atom == b.atom)) && (a.at_us == b.at_us) && (a.x == b.x) && (a.y == b.y) && (a.a == b.a) && (a.b == b.b) && (a.c == b.c) && (raw same_text(was.bytes[a.from...a.to], t.trace.bytes[b.from...b.to]));
+        relay expect(t, same, `step &{i}: kind &{a.kind} and &{b.kind}, deed &{a.atom} and &{b.atom}, at &{a.at_us} and &{b.at_us}`);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+async func:again = NIL(Tester->:t) {
+    t.config.width = 360i64; t.config.height = 200i64;
+    Room:r = raw room(COUNTER);
+    relay (await make_story(t, @r));
+    List<uint8>:file = raw replay_bytes(t);
+    Trace:was = raw copy_trace(@t.trace);
+    Replay:q = raw read_replay(file[0i64...file.count]);
+    relay expect(t, q.fault == ReplayFault.None, "the file can be read");
+    drop r.start_over();
+    bool:wrong = relay (await replay(t, @r, @q));
+    relay expect(t, !wrong, "nothing is wrong");
+    relay same_steps(t, @was, true);
+    List<uint8>:second = raw replay_bytes(t);
+    relay expect(t, raw same_text(file[0i64...file.count], second[0i64...second.count]), "the same file again");
+    drop r.ends();
+    pass NIL;
+};
+async func:as_scenario = NIL(Tester->:t) {
+    t.config.width = 360i64; t.config.height = 200i64;
+    Room:r = raw room(COUNTER);
+    relay (await make_story(t, @r));
+    uint64:hash = t.hash;
+    Trace:was = raw copy_trace(@t.trace);
+    List<uint8>:story = raw plain_story(@t.trace);
+    string:text = raw owned(story[0i64...story.count]);
+    drop r.start_over();
+    drop begin(t, @r);
+    relay (await run_scenario(t, @r, text));
+    relay expect(t, t.hash == hash, "the same picture");
+    // Each line of a scenario is a deed of its own
+    relay same_steps(t, @was, false);
+    drop r.ends();
+    pass NIL;
+};
+async func:scenario_case = NIL(Tester->:t, string:text, string:part) {
+    Room:r = raw room(COUNTER);
+    drop begin(t, @r);
+    Result<NIL>:e = await run_scenario(t, @r, text);
+    if (string_bytes(part).len == 0i64) { if (e.is_error) { relay e; } } else { relay was_blamed(t, e.is_error, part); }
+    drop r.ends();
+    pass NIL;
+};
+async func:scenarios = NIL(Tester->:t) {
+    relay (await scenario_case(t, "# A line that nobody reads\n\nclick button \"One more\"\n  click button with \"more\"\nexpect heading \"2\"\nclick button \"From the beginning\"\nexpect heading \"0\"\nexpect unusable button \"From the beginning\"\nexpect no heading \"2\"\nexpect 1 heading\nkey Tab\nkey Space\nexpect heading \"1\"\nwait 100\nframe\ntheme contrast\nscale 200\nsettle\naudit\n", ""));
+    relay (await scenario_case(t, "click button \"One more\"\nexpect heading \"7\"\n", "line 2"));
+    relay (await scenario_case(t, "clack button \"One more\"\n", "isn't something that one can do"));
+    relay (await scenario_case(t, "click knob \"One more\"\n", "\"knob\" isn't a role"));
+    relay (await scenario_case(t, "click button \"One more\" twice\n", "nobody knows what \"twice\" means"));
+    relay (await scenario_case(t, "scale 4000\n", "50 to 800"));
+    relay (await scenario_case(t, "resize 0 10\n", "1 to 8192"));
+    relay (await scenario_case(t, "step fly 1 2\n", "isn't a kind of step"));
+    relay (await scenario_case(t, "wait long\n", "has to be a number"));
+    relay (await scenario_case(t, "holding S click button \"One more\"\n", "come modifiers"));
+    relay (await scenario_case(t, "holding Ctrl+Shift click button \"One more\"\nexpect heading \"1\"\n", ""));
+    relay (await scenario_case(t, "expect value \"x\" of button\n", "comes `in`"));
+    pass NIL;
+};
+// Nothing that goes down in a trace stays down, and nothing comes up that isn't
+func:is_whole = NIL(Tester->:t, Trace->:r) {
+    int64:buttons = 0i64;
+    int64:keys = 0i64;
+    bool:word = false;
+    int64:i = 0i64;
+    while (i < r.steps.count) decreases (r.steps.count - i) {
+        UiStep:s = r.steps[i];
+        pick (s.kind) {
+            (STEP_DOWN) { buttons = buttons + 1i64; }, (STEP_UP) { buttons = buttons - 1i64; },
+            (STEP_KEY_DOWN) { if ((s.c & 256i64) == 0i64) { keys = keys + 1i64; } }, (STEP_KEY_UP) { keys = keys - 1i64; },
+            (STEP_PREEDIT) { word = s.to > s.from; }, (STEP_TEXT) { word = false; },
+            (*) { }
+        }
+        relay expect(t, (buttons >= 0i64) && (keys >= 0i64), `step &{i} lets go of something that isn't held`);
+        i = i + 1i64;
+    }
+    relay expect(t, (buttons == 0i64) && (keys == 0i64) && !word, `&{buttons} buttons and &{keys} keys are still down`);
+    pass NIL;
+};
+async func:fuzz_case = int64(Tester->:t, uint64:seed, int64:deeds) {
+    t.config.seed = seed;
+    Room:r = raw room(COUNTER);
+    r.wrong_at = 3i64;
+    Result<NIL>:e = await fuzz(t, @r, deeds);
+    int64:left = raw deeds_in(@t.trace);
+    relay was_blamed(t, e.is_error, "there are 3");
+    relay is_whole(t, @t.trace);
+    relay expect(t, r.n == 3i64, "the window is as the shortest trace leaves it");
+    drop r.ends();
+    pass left;
+};
+// 250 deeds by hand, so that the first 249 are no reason, and 5 or fewer are left
+async func:shorter = NIL(Tester->:t) {
+    t.config.width = 360i64; t.config.height = 200i64;
+    Room:r = raw room(COUNTER);
+    r.wrong_at = 3i64;
+    drop r.start_over();
+    drop begin(t, @r);
+    int64:i = 0i64;
+    while (i < 246i64) decreases (246i64 - i) {
+        if (i % 6i64 == 0i64) { drop type_in(t, @r, "x"); }
+        else if (i % 6i64 == 1i64) { drop compose(t, @r, "に", 3i64); drop commit(t, @r, "二"); }
+        else if (i % 6i64 == 2i64) { drop drag_from(t, @r, raw spot(t, 1280i64, 9000i64), raw spot(t, 12800i64, 9600i64), 4i64); }
+        else if (i % 6i64 == 3i64) { relay (await pump_us(t, @r, 20000i64)); }
+        else if (i % 6i64 == 4i64) { drop resize(t, @r, 360i64 + i, 200i64); }
+        else { relay press(t, @r, "Shift+Left"); }
+        i = i + 1i64;
+    }
+    relay expect(t, r.n == 0i64, `it is at &{r.n} by then`);
+    relay click(t, @r, raw by_role(Role.Button, "One more"));
+    relay press(t, @r, "Enter");
+    relay press(t, @r, "Escape");
+    relay click(t, @r, raw by_role(Role.Button, "One more"));
+    drop r.check(t);
+    relay expect(t, t.rule.count > 0i64, "it is wrong now");
+    relay expect(t, (raw deeds_in(@t.trace)) >= 250i64, `&{raw deeds_in(@t.trace)} deeds`);
+    Result<NIL>:e = await explain_case(t, @r);
+    int64:left = raw deeds_in(@t.trace);
+    relay was_blamed(t, e.is_error, "there are 3");
+    relay expect(t, left <= 5i64, `&{left} deeds are left`);
+    relay is_whole(t, @t.trace);
+    drop r.ends();
+    pass NIL;
+};
+async func:explain_case = NIL(Tester->:t, Room->:r) { relay (await explain(t, r, 250i64)); pass NIL; };
+async func:every_seed = NIL(Tester->:t) {
+    t.config.width = 360i64; t.config.height = 200i64;
+    uint64:seed = 1u64;
+    int64:met = 0i64;
+    while (seed <= 20u64) decreases (21u64 - seed) {
+        int64:left = relay (await fuzz_case(t, seed, 250i64));
+        relay expect(t, (left >= 3i64) && (left <= 5i64), `seed &{seed}: &{left} deeds are left`);
+        met = met + left;
+        seed = seed + 1u64;
+    }
+    drop warn(t, `&{met} deeds are left of 20 traces`);
+    pass NIL;
+};
+// A program that is wrong from its beginning, and one that is after a single deed
+async func:none_and_one = NIL(Tester->:t) {
+    int64:at = 0i64;
+    while (at < 2i64) decreases (2i64 - at) {
+        Room:r = raw room(COUNTER);
+        r.wrong_at = at;
+        drop r.start_over();
+        drop begin(t, @r);
+        if (at == 1i64) { relay click(t, @r, raw by_role(Role.Button, "One more")); }
+        drop r.check(t);
+        relay expect(t, t.rule.count > 0i64, "it is wrong");
+        int64:steps = t.trace.steps.count;
+        Result<NIL>:e = await explain_case(t, @r);
+        relay expect(t, e.is_error, "it fails");
+        relay was_blamed(t, e.is_error, `&{at} of them are enough`);
+        // The pointer need not be moved before it is pressed
+        relay expect(t, t.trace.steps.count == 2i64 * at, `&{t.trace.steps.count} steps, and there were &{steps}`);
+        drop r.ends();
+        at = at + 1i64;
+    }
+    pass NIL;
+};
+async func:room_case = NIL(Tester->:t, int64:c, string:part) {
+    t.config.width = 360i64; t.config.height = 200i64;
+    Room:r = raw room(COUNTER);
+    r.wrong_at = 3i64;
+    r.c = c;
+    Result<NIL>:e = await fuzz(t, @r, 250i64);
+    relay was_blamed(t, e.is_error, part);
+    drop r.ends();
+    pass NIL;
+};
+async func:budget = NIL(Tester->:t) { t.config.most_shrink_replays = 10i64; t.config.seed = 5u64; relay (await room_case(t, 0i64, "most_shrink_replays is used up")); pass NIL; };
+// The file says what the pictures were. A program that draws something else is found out at the first frame that differs
+async func:other_pictures = NIL(Tester->:t) {
+    Room:r = raw room(COUNTER);
+    drop begin(t, @r);
+    relay (await pump(t, @r));
+    relay (await pump(t, @r));
+    relay click(t, @r, raw by_role(Role.Button, "One more"));
+    relay (await pump(t, @r));
+    List<uint8>:file = raw replay_bytes(t);
+    Replay:q = raw read_replay(file[0i64...file.count]);
+    Room:o = raw room(COUNTER);
+    o.n = 1i64;
+    Result<bool>:e = await replay(t, @o, @q);
+    if (e.is_error) { relay expect(t, e.err == ETuiReplayDiverged, "other pictures are ETuiReplayDiverged"); }
+    relay was_blamed(t, e.is_error, "frame 1, at 16666 us, looks different");
+    // Nothing else than the third frame
+    q.trace.frames[2i64].hash = q.trace.frames[2i64].hash ^ 1u64;
+    drop r.start_over();
+    Result<bool>:f = await replay(t, @r, @q);
+    relay was_blamed(t, f.is_error, "frame 3");
+    drop r.ends(); drop o.ends();
+    pass NIL;
+};
+// A file of the first version of the format, which every later one has to read and to play
+async func:version_one = NIL(Tester->:t) {
+    Replay:q = relay open_replay(t, "tests/assets/version1.npkreplay");
+    Room:r = raw room(COUNTER);
+    r.wrong_at = 2i64;
+    bool:wrong = relay (await replay_model(t, @r, @q));
+    relay expect(t, wrong, "the same is wrong again");
+    relay expect(t, t.failed_step == q.failed_step, `it was wrong after step &{q.failed_step}, and is after &{t.failed_step}`);
+    relay was_blamed(t, true, "there are 2");
+    drop r.ends();
+    pass NIL;
+};
+async func:nothing_wrong = NIL(Tester->:t) {
+    fixed int64[5]:KINDS = [COUNTER, BUSY, GRID, CODE, DIALOG];
+    int64:i = 0i64;
+    while (i < 5i64) decreases (5i64 - i) {
+        Room:r = raw room(KINDS[i]);
+        t.config.seed = (100i64 + i) =>! uint64;
+        relay (await fuzz(t, @r, 200i64));
+        drop r.ends();
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// Nothing in a report does anything, whatever the things in the window are called
+async func:reports = NIL(Tester->:t) {
+    Room:r = raw room(HOSTILE);
+    drop begin(t, @r);
+    relay (await pump(t, @r));
+    Result<NIL>:e = click(t, @r, raw the_only(Role.Button));
+    relay expect(t, e.is_error, "there are more than one");
+    List<uint8>:o = raw report_bytes(t, "picture.png");
+    drop forget_trouble(t);
+    fixed uint8[]:b = o[0i64...o.count];
+    relay expect(t, !(raw has_part(b, string_bytes("\n<script"))) && !(raw has_part(b, string_bytes(" <script>alert(1)</script> "))), "no element begins");
+    int64:from = 0i64;
+    // Whatever is a name stands in a block, or has a \ before each sign
+    while (from < b.len) decreases (b.len - from) {
+        int64:stop = from;
+        while (stop < b.len) decreases (b.len - stop) { if (b[stop] == 10u8) { break; } stop = stop + 1i64; }
+        bool:block = false;
+        if (stop - from >= 4i64) { block = raw same_text(b[from...(from + 4i64)], string_bytes("    ")); }
+        if (!block) { relay expect(t, !(raw has_part(b[from...stop], string_bytes("<script"))) && !(raw has_part(b[from...stop], string_bytes("](javascript"))), "a line of text has something in it that a browser does"); }
+        from = stop + 1i64;
+    }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { relay expect(t, (b[i] >= 32u8) || (b[i] == 10u8), `byte &{i} of the report is &{b[i]}`); i = i + 1i64; }
+    relay expect(t, !(raw has_part(b, string_bytes("\xe2\x80\xae"))), "nothing turns the text round");
+    drop r.ends();
+    pass NIL;
+};
+pub async func:run_traces = NIL(Tester->:t, string:test) {
+    if (raw is_test(test, "traces: again")) { relay (await again(t)); }
+    else if (raw is_test(test, "traces: as a scenario")) { relay (await as_scenario(t)); }
+    else if (raw is_test(test, "traces: scenarios")) { relay (await scenarios(t)); }
+    else if (raw is_test(test, "traces: shorter")) { relay (await shorter(t)); }
+    else if (raw is_test(test, "traces: every seed")) { relay (await every_seed(t)); }
+    else if (raw is_test(test, "traces: none and one")) { relay (await none_and_one(t)); }
+    else if (raw is_test(test, "traces: flaky")) { relay (await room_case(t, 1i64, "have failed 2 times of 3")); }
+    else if (raw is_test(test, "traces: another trouble")) { relay (await room_case(t, 2i64, "something else was wrong on the way, and wasn't followed: two")); }
+    else if (raw is_test(test, "traces: budget")) { relay (await budget(t)); }
+    else if (raw is_test(test, "traces: other pictures")) { relay (await other_pictures(t)); }
+    else if (raw is_test(test, "traces: version 1")) { relay (await version_one(t)); }
+    else if (raw is_test(test, "traces: nothing wrong")) { relay (await nothing_wrong(t)); }
+    else if (raw is_test(test, "traces: reports")) { relay (await reports(t)); }
+    pass NIL;
+};

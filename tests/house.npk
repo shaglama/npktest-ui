@@ -1,0 +1,51 @@
+mod:house;
+
+// The harness tried on itself. With HOUSE=trouble it's the suite whose tests fail, and with HOUSE=corpus what draws the pictures for tests/tui11_corpus.py.
+use "../../npkgui/src/api/npkgui_api.npk".*;
+use "../../npkgui/src/system/os_files.npk".{own_value};
+use "../src/api/npktest_ui_api.npk".*;
+use "./t_clock.npk".*;
+use "./t_corpus.npk".*;
+use "./t_drawing.npk".*;
+use "./t_gallery.npk".*;
+use "./t_input.npk".*;
+use "./t_rules.npk".*;
+use "./t_traces.npk".*;
+use "./t_trouble.npk".*;
+
+struct:House = { int64:none; };
+impl:House:Suite = {
+    func:name = string(House->:self) never fails { pass "house"; };
+    func:tests = string(House->:self) never fails { pass `&{CLOCK_TESTS}&{"\n"}&{INPUT_TESTS}&{"\n"}&{RULES_TESTS}&{"\n"}&{TRACE_TESTS}&{"\n"}&{DRAWING_TESTS}&{"\n"}&{GALLERY_TESTS}`; };
+    async func:run = NIL(House->:self, Tester->:t, string:test) {
+        // Each one knows its own, and does nothing for the others
+        relay (await run_clock(t, test));
+        relay (await run_input(t, test));
+        relay (await run_rules(t, test));
+        relay (await run_traces(t, test));
+        relay (await run_drawing(t, test));
+        relay (await run_gallery(t, test));
+        pass NIL;
+    };
+};
+async func:main = int32(cstring[]:args) {
+    string:which = raw own_value("HOUSE");
+    if (raw is_test(which, "trouble")) { Trouble:x = Trouble{ none: 0i64 }; Result<int32>:c = await run_suite(@x, args); if (c.is_error) { exit 1i32; } exit c.value; }
+    if (raw is_test(which, "corpus")) { Corpus:x = Corpus{ none: 0i64 }; Result<int32>:c = await run_suite(@x, args); if (c.is_error) { exit 1i32; } exit c.value; }
+    House:h = House{ none: 0i64 };
+    Result<int32>:code = await run_suite(@h, args);
+    if (code.is_error) { exit 1i32; }
+    exit code.value;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ETuiExpected, ETuiNotFound, ETuiAmbiguous, ETuiCovered, ETuiClockRange, ETuiSettleTimeout, ETuiTaskRunaway, ETuiViolation, ETuiWaiver, ETuiGoldenMismatch, ETuiGoldenMissing, ETuiPath, ETuiFontSetMismatch, ETuiScenario, ETuiRenderer, ETuiReplayDamaged, ETuiReplayVersion, ETuiReplayDiverged, ETuiSkipped) { exit 70i32; },
+        (EShdKernelSpan, CastRange) { exit 89i32; },
+        (OutOfBounds, IntOverflow, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak, DriverLeak) { exit 90i32; },
+        (ShapeStaleHandle, ShapeBadRange, ShapeNoSlot, ShapeBadFont, ShapeTooLarge, BidiParaTooLong, BidiNoSlot, BidiStaleHandle, BidiBadRange) { exit 91i32; },
+        (EGpuUnsupported, EGpuLost, EGpuRefused, EGpuOutOfMemory, EVkUnsupported, EVkDeviceLost, EVkOutOfMemory, EVkFailed, EVkContextLost, EVkBadUse, EVkBadPipeline) { exit 92i32; },
+        (EDriverSpawn, EDriverFault, EDriverDeadline, EDriverProtocol, EDriverError, EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap, BadPath, DeadlineExceeded) { exit 93i32; },
+        (EBusAddress, EBusAddressTooLong, EBusBadUse, EBusDisconnected, EBusNoBus, EBusPortalUnavailable, EBusSendQueueFull, EBusTooManyPending, EBusTooManyRules, EProcArgs, EProcSpawn, EProcDeadline, EProcWait) { exit 94i32; },
+        (*) { exit 99i32; }
+    }
+};

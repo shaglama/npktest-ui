@@ -1,0 +1,60 @@
+mod:kept_frames;
+
+// The pictures of a run, for who wants to see it again. They are kept as QOI while the test goes on, and when there are too many of them the oldest go first.
+use "../../../npkgui/src/system/os_files.npk".{add_all};
+use "../harness/tester.npk".*;
+use "../store/picture_files.npk".{PictureBytes, qoi_of};
+use "../store/words.npk".{put_number};
+use "./watch.npk".{is_watched, show_all};
+
+// Takes away what is in front of byte `from`
+func:forget_before = NIL(Tester->:t, int64:from) never fails {
+    int64:left = t.kept_bytes.count - from;
+    for (int64:i in 0i64...left) { t.kept_bytes[i] = t.kept_bytes[from + i]; }
+    drop list_truncate(@t.kept_bytes, left);
+    int64:k = 0i64;
+    int64:i = 0i64;
+    while (i < t.kept.count) decreases (t.kept.count - i) {
+        KeptFrame:f = t.kept[i];
+        if (f.from >= from) { f.from = f.from - from; f.to = f.to - from; t.kept[k] = f; k = k + 1i64; }
+        i = i + 1i64;
+    }
+    drop list_truncate(@t.kept, k);
+    t.left_out = true;
+    pass NIL;
+};
+// The last picture. One that looks as the one before has the same bytes
+pub func:keep_frame = NIL(Tester->:t) never fails {
+    KeptFrame:f = KeptFrame{ frame: t.trace.frames.count - 1i64, hash: t.hash, from: 0i64, to: 0i64 };
+    if (t.kept.count > 0i64) {
+        KeptFrame:last = t.kept[t.kept.count - 1i64];
+        if (last.hash == t.hash) { f.from = last.from; f.to = last.to; drop list_push(@t.kept, f); pass NIL; }
+    }
+    PictureBytes:q = raw qoi_of(t.pixels[0i64...t.pixels.len], t.wide, t.high);
+    if (!q.good || (q.length > t.config.most_bundle_bytes)) { t.left_out = true; pass NIL; }
+    // Half of them go at once, so that this isn't done for each picture
+    if (t.kept_bytes.count + q.length > t.config.most_bundle_bytes) {
+        int64:half = t.kept_bytes.count / 2i64;
+        int64:from = t.kept_bytes.count;
+        int64:i = t.kept.count;
+        while (i > 0i64) decreases i { i = i - 1i64; if (t.kept[i].from >= half) { from = t.kept[i].from; } }
+        drop forget_before(t, from);
+    }
+    f.from = t.kept_bytes.count;
+    drop add_all(@t.kept_bytes, q.bytes[0i64...q.length]);
+    f.to = t.kept_bytes.count;
+    drop list_push(@t.kept, f);
+    pass NIL;
+};
+// To everybody who looks on
+pub func:show_frame = NIL(Tester->:t) never fails {
+    if (!(raw is_watched(@t.watch))) { pass NIL; }
+    PictureBytes:q = raw qoi_of(t.pixels[0i64...t.pixels.len], t.wide, t.high);
+    if (!q.good) { pass NIL; }
+    List<uint8>:m = raw list_init::<uint8>(q.length + 16i64);
+    drop put_number(@m, t.now_us =>! uint64, 8i64);
+    drop put_number(@m, t.frames =>! uint64, 8i64);
+    drop add_all(@m, q.bytes[0i64...q.length]);
+    drop show_all(@t.watch, "FRAM", m[0i64...m.count]);
+    pass NIL;
+};

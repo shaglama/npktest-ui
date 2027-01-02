@@ -1,0 +1,136 @@
+mod:backends;
+
+// Pictures without a screen: npkrender-fb draws into memory, and npkrender-gpu on lavapipe, Mesa's Vulkan driver that needs no graphics card, whose pictures are read back. No file in /dev/shm belongs to a picture of the processor's, and no window system is asked for anything.
+use "../../../npkcompress/src/checksum/xxhash.npk".{xxh64};
+use "../../../npkrender-scene/src/api/npkrender_scene_api.npk".{SceneRenderer, RendererPolicy, GpuState, GpuSetup, gpu_setup, use_gpu, work_ahead, end_renderer, SurfaceId, NO_SURFACE, SurfaceKind, surface_desc, Scene, open_surface, resize_surface, close_surface, draw_scene, read_surface, FrameResult, FrameEnd, RendererKind, end_scene};
+use "../../../npkgui/src/system/os_files.npk".{read_folder, Folder, open_to_read, close_it, own_value, own_folder};
+use "../../../npkgui/src/ui/ui_paint.npk".{paint_ui};
+use "../contracts/test_errors.npk".*;
+use "../contracts/test_types.npk".*;
+use "../perceptual/frame_diff.npk".{DiffVerdict, diff_frames, tolerance_of};
+use "./tester.npk".*;
+
+func:is_file = bool(string:path) never fails { int64:f = raw open_to_read(string_bytes(path)); drop close_it(f); pass f >= 0i64; };
+func:is_manifest = bool(fixed uint8[]:name) never fails {
+    fixed uint8[]:a = string_bytes("lvp_icd");
+    fixed uint8[]:z = string_bytes(".json");
+    if (name.len < a.len + z.len) { pass false; }
+    int64:i = 0i64;
+    while (i < a.len) decreases (a.len - i) { if (name[i] != a[i]) { pass false; } i = i + 1i64; }
+    i = 0i64;
+    while (i < z.len) decreases (z.len - i) { if (name[name.len - z.len + i] != z[i]) { pass false; } i = i + 1i64; }
+    pass true;
+};
+func:manifest_in = string(string:folder) never fails {
+    Folder:f = raw read_folder(string_bytes(folder), 10000i64);
+    int64:i = 0i64;
+    while (i < f.entries.count) decreases (f.entries.count - i) {
+        fixed uint8[]:n = f.text[f.entries[i].from...f.entries[i].to];
+        if (raw is_manifest(n)) { pass string_concat(string_concat(folder, "/"), string_from_bytes(n.ptr, n.len)); }
+        i = i + 1i64;
+    }
+    pass "";
+};
+// The manifest of lavapipe: what NPKTEST_LAVAPIPE names, or where the loader of Vulkan looks. "" when there is none
+pub func:find_lavapipe = string() never fails {
+    string:said = raw own_value("NPKTEST_LAVAPIPE");
+    if (string_bytes(said).len > 0i64) { pass is (raw is_file(said)) : move(said) : ""; }
+    string:a = raw manifest_in("/usr/share/vulkan/icd.d");
+    if (string_bytes(a).len > 0i64) { pass move(a); }
+    string:b = raw manifest_in("/usr/local/share/vulkan/icd.d");
+    if (string_bytes(b).len > 0i64) { pass move(b); }
+    pass (raw manifest_in("/etc/vulkan/icd.d"));
+};
+// The helper of npkvulkan that talks to the driver: what NPKGUI_DRIVER names, or beside this program
+pub func:find_driver = string() never fails {
+    string:said = raw own_value("NPKGUI_DRIVER");
+    if (string_bytes(said).len > 0i64) { pass is (raw is_file(said)) : move(said) : ""; }
+    string:folder = raw own_folder();
+    string:beside = string_concat(folder, "/npkvk_drv");
+    pass is (raw is_file(beside)) : move(beside) : "";
+};
+// Begins the GPU, which takes its real time. The clock of the test stands still meanwhile
+async func:begin_gpu = NIL(Tester->:t) {
+    string:icd = is (string_bytes(t.lavapipe).len > 0i64) : string_concat(t.lavapipe, "") : raw find_lavapipe();
+    string:drv = is (string_bytes(t.driver).len > 0i64) : string_concat(t.driver, "") : raw find_driver();
+    if (string_bytes(icd).len == 0i64) { drop blame(t, "skipped", "SKIPPED: lavapipe isn't installed"); fail ETuiSkipped; }
+    if (string_bytes(drv).len == 0i64) { drop blame(t, "skipped", "SKIPPED: npkvk_drv, the helper of npkvulkan, isn't there: NPKGUI_DRIVER names it"); fail ETuiSkipped; }
+    GpuSetup:g = raw gpu_setup(drv);
+    g.env = `VK_DRIVER_FILES=&{icd}&{"\n"}VK_ICD_FILENAMES=&{icd}&{"\n"}VK_LOADER_LAYERS_DISABLE=~implicit~&{"\n"}LP_NUM_THREADS=1`;
+    g.patience = t.config.patience;
+    drop use_gpu(raw renderer_of(t), move(g));
+    int64:turns = 10000i64;
+    while (turns > 0i64) decreases turns { turns = turns - 1i64; bool:more = relay (await work_ahead(raw renderer_of(t), 0i64)); if (!more) { break; } }
+    if (t.renderers[0i64].state != GpuState.Ready) { drop blame(t, "skipped", "SKIPPED: lavapipe is installed, and doesn't start"); fail ETuiSkipped; }
+    pass NIL;
+};
+// Ends the helper, if there is one
+pub async func:end_drawing = NIL(Tester->:t) { relay (await end_renderer(raw renderer_of(t))); t.surface = NO_SURFACE; t.beside = NO_SURFACE; pass NIL; };
+
+func:pixels_for = int64(int64:units_q6, int64:scale_120) pure never fails { pass ((units_q6 * scale_120) + 7679i64) / 7680i64; };
+pub async func:surface_for = SurfaceId(Tester->:t, SurfaceId:s, int64:w, int64:h, bool:by_processor) {
+    if (s.id != NO_SURFACE.id) { discard(raw resize_surface(raw renderer_of(t), s, w, h)); pass s; }
+    SurfaceId:made = relay (await open_surface(raw renderer_of(t), raw surface_desc(SurfaceKind.Memory, w, h)));
+    if (made.id == NO_SURFACE.id) { drop blame(t, "renderer", `there is no memory for a picture of &{w} x &{h}`); fail ETuiRenderer; }
+    if (by_processor) { t.renderers[0i64].surfaces[made.id & 4095i64].only_here = true; }
+    pass made;
+};
+// Draws a scene. Who is busy is asked again
+async func:draw_patiently = FrameResult(SceneRenderer->:r, SurfaceId:s, Scene->:scene, int64:now) {
+    int64:turns = 600i64;
+    FrameResult:q = relay (await draw_scene(r, s, scene, now));
+    while ((q.became == FrameEnd.Busy) && (turns > 0i64)) decreases turns { turns = turns - 1i64; FrameResult:n = relay (await draw_scene(r, s, scene, now)); q = n; }
+    pass q;
+};
+// Draws a scene, and says whether the picture is another one now
+pub async func:draw_on_surface = bool(Tester->:t, SurfaceId:s, Scene->:scene) {
+    FrameResult:q = relay (await draw_patiently(raw renderer_of(t), s, scene, t.ui.now));
+    if (q.became == FrameEnd.Unchanged) { pass false; }
+    if (q.became != FrameEnd.Shown) { drop blame(t, "renderer", `the renderer didn't draw the window: FrameEnd &{q.became =>! int64}`); fail ETuiRenderer; }
+    pass true;
+};
+// Reads the last picture of a scene. When the driver goes just then, the picture goes with it, and the processor draws it once more
+async func:read_back = bool(SceneRenderer->:r, SurfaceId:s, Scene->:scene, int64:now, uint8[]:out) {
+    bool:there = relay (await read_surface(r, s, out));
+    if (there || (r.policy == RendererPolicy.OnlyProcessor)) { pass there; }
+    r.surfaces[s.id & 4095i64].past.there = false;
+    FrameResult:q = relay (await draw_patiently(r, s, scene, now));
+    if (q.became != FrameEnd.Shown) { pass false; }
+    pass (relay (await read_surface(r, s, out)));
+};
+// Draws the window as it is, and reads the picture back
+pub async func:draw_window = NIL(Tester->:t) {
+    int64:w = raw pixels_for(t.ui.width, t.ui.scale_120);
+    int64:h = raw pixels_for(t.ui.height, t.ui.scale_120);
+    if ((t.config.backend != Backend.Processor) && (t.renderers[0i64].state == GpuState.Off) && (t.renderers[0i64].losses == 0i64)) { relay (await begin_gpu(t)); }
+    SurfaceId:own = relay (await surface_for(t, t.surface, w, h, t.config.backend != Backend.Lavapipe));
+    t.surface = own;
+    drop paint_ui(@t.ui, @t.scene, w, h);
+    discard(raw end_scene(@t.scene));
+    bool:fresh = relay (await draw_on_surface(t, t.surface, @t.scene));
+    if (fresh || (t.wide != w) || (t.high != h)) {
+        if ((t.wide != w) || (t.high != h)) { t.pixels = buffer_new(4i64 * w * h); t.wide = w; t.high = h; }
+        bool:there = relay (await read_back(raw renderer_of(t), t.surface, @t.scene, t.ui.now, t.pixels[0i64...t.pixels.len]));
+        if (!there) { drop blame(t, "renderer", "a picture can't be read back"); fail ETuiRenderer; }
+        t.hash = raw xxh64(t.pixels[0i64...t.pixels.len], 0u64);
+    }
+    if (t.config.backend == Backend.Both) { relay (await compare_backends(t, w, h)); }
+    pass NIL;
+};
+// The same frame by the GPU. When its driver is gone there is nothing to compare, and the test goes on
+async func:compare_backends = NIL(Tester->:t, int64:w, int64:h) {
+    if (t.renderers[0i64].state != GpuState.Ready) { pass NIL; }
+    SurfaceId:own = relay (await surface_for(t, t.beside, w, h, false));
+    t.beside = own;
+    FrameResult:q = relay (await draw_patiently(raw renderer_of(t), t.beside, @t.scene, t.ui.now));
+    if (q.became == FrameEnd.Unchanged) { pass NIL; }
+    if (q.became != FrameEnd.Shown) { drop blame(t, "renderer", `the GPU didn't draw the window: FrameEnd &{q.became =>! int64}`); fail ETuiRenderer; }
+    if (q.drawn_by != RendererKind.Gpu) { drop warn(t, `frame &{t.frames + 1i64}: the driver of the GPU was lost, and the processor has drawn it`); pass NIL; }
+    if (t.before.len != 4i64 * w * h) { t.before = buffer_new(4i64 * w * h); }
+    bool:there = relay (await read_back(raw renderer_of(t), t.beside, @t.scene, t.ui.now, t.before[0i64...t.before.len]));
+    if (!there) { drop blame(t, "renderer", "a picture of the GPU can't be read back"); fail ETuiRenderer; }
+    if (t.renderers[0i64].state != GpuState.Ready) { drop warn(t, `frame &{t.frames + 1i64}: the driver of the GPU was lost, and the processor has drawn it`); pass NIL; }
+    DiffVerdict:d = raw diff_frames(t.pixels[0i64...t.pixels.len], t.before[0i64...t.before.len], w, h, raw tolerance_of(Profile.CrossBackend));
+    if (!d.same) { drop blame(t, "backends", `the GPU draws frame &{t.frames + 1i64} in another way than the processor: &{d.wrong} pixels, most of them near &{d.worst_x}, &{d.worst_y}`); fail ETuiGoldenMismatch; }
+    pass NIL;
+};

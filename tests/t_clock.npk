@@ -1,0 +1,170 @@
+mod:t_clock;
+
+// Time: gates 2 and 23.
+use "../../npkgui/src/api/npkgui_api.npk".*;
+use "../../npkcompress/src/checksum/xxhash.npk".{xxh64};
+use "../src/api/npktest_ui_api.npk".*;
+use "../src/store/words.npk".{put_number};
+use "./room.npk".*;
+use "./told.npk".*;
+
+pub fixed string:CLOCK_TESTS = "clock: a thousand frames\nclock: what never ends\nclock: a timer\nclock: order\nclock: range\nclock: runaway\nclock: an hour\nclock: frames";
+func:sum_of_frames = uint64(Tester->:t) never fails {
+    List<uint8>:o = raw list_init::<uint8>(16i64 * (t.trace.frames.count + 1i64));
+    int64:i = 0i64;
+    while (i < t.trace.frames.count) decreases (t.trace.frames.count - i) { drop put_number(@o, t.trace.frames[i].at_us =>! uint64, 8i64); drop put_number(@o, t.trace.frames[i].hash, 8i64); i = i + 1i64; }
+    pass (raw xxh64(o[0i64...o.count], 0u64));
+};
+// A bar that goes round, a caret that blinks and a box that moves, frame by frame
+async func:run_busy = uint64(Tester->:t, int64:frames) {
+    Room:r = raw room(BUSY);
+    drop begin(t, @r);
+    relay click(t, @r, raw the_only(Role.TextBox));
+    int64:i = 0i64;
+    while (i < frames) decreases (frames - i) {
+        if (i % 100i64 == 50i64) { drop r.start_over(); r.set = i % 200i64 == 50i64; drop view_again(t, @r); }
+        relay (await pump(t, @r));
+        i = i + 1i64;
+    }
+    relay expect(t, t.trace.frames.count == frames, `&{t.trace.frames.count} frames`);
+    drop r.ends();
+    pass (raw sum_of_frames(t));
+};
+// The same a hundred times over
+async func:thousand = NIL(Tester->:t) {
+    t.config.width = 160i64; t.config.height = 150i64;
+    t.config.rules = false;
+    uint64:first = relay (await run_busy(t, 1000i64));
+    int64:i = 1i64;
+    while (i < 100i64) decreases (100i64 - i) {
+        uint64:again = relay (await run_busy(t, 1000i64));
+        relay expect(t, again == first, `run &{i + 1i64} has other frames than the first one`);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+async func:never_ends = NIL(Tester->:t) {
+    Room:r = raw room(BUSY);
+    drop begin(t, @r);
+    relay click(t, @r, raw the_only(Role.TextBox));
+    relay (await settle(t, @r));
+    relay expect(t, t.ui.wakes.count > 0i64, "the bar still goes round");
+    int64:before = t.frames;
+    relay click(t, @r, raw by_role(Role.Button, "Move"));
+    relay (await settle(t, @r));
+    // The box has needed 300 ms for its way
+    relay expect(t, (t.frames - before >= 18i64) && (t.frames - before <= 24i64), `&{t.frames - before} frames until the box has arrived`);
+    relay expect_there(t, raw the_only(Role.ProgressBar));
+    drop r.ends();
+    pass NIL;
+};
+async func:a_timer = NIL(Tester->:t) {
+    Room:r = raw room(TIMER);
+    drop begin(t, @r);
+    Result<int64>:e = await settle_within(t, @r, 2000000i64);
+    if (e.is_error) { relay expect(t, e.err == ETuiSettleTimeout, "it fails because of the time"); }
+    relay was_blamed(t, e.is_error, "\"Ticker\" waits for");
+    // What doesn't wait for rest goes on
+    int64:before = t.frames;
+    relay (await pump_us(t, @r, 1000000i64));
+    relay expect(t, (t.frames - before >= 15i64) && (t.frames - before <= 20i64), `&{t.frames - before} frames in a second`);
+    drop r.ends();
+    pass NIL;
+};
+func:type_later = bool(Tester->:t, int64:at_us, string:text) never fails { UiStep:s = raw plain_step(STEP_TEXT); pass (raw hand_later(t, at_us, s, string_bytes(text))); };
+// What is to come at one moment comes in the order in which it was said, and before the frame of that moment
+async func:in_order = NIL(Tester->:t) {
+    Room:r = raw room(BUSY);
+    drop begin(t, @r);
+    relay click(t, @r, raw the_only(Role.TextBox));
+    relay (await pump(t, @r));
+    int64:frame = 100000i64;
+    relay expect(t, (raw type_later(t, frame, "b")) && (raw type_later(t, frame, "c")) && (raw type_later(t, frame - 1i64, "a")) && (raw type_later(t, frame + 1i64, "d")), "they can wait");
+    relay expect(t, !(raw type_later(t, t.now_us - 1i64, "x")), "nothing can come in the past");
+    relay (await pump_us(t, @r, frame - t.now_us));
+    relay expect_value(t, raw the_only(Role.TextBox), "abc");
+    // The picture of 100,000 us has all three: the next one without anything new is the same but for the bar
+    relay expect(t, t.trace.frames[t.trace.frames.count - 1i64].at_us == frame, `the last frame is at &{t.trace.frames[t.trace.frames.count - 1i64].at_us}`);
+    int64:last = t.trace.steps.count - 1i64;
+    while (last > 0i64) decreases last { if (t.trace.steps[last].kind == STEP_TEXT) { break; } last = last - 1i64; }
+    relay expect(t, t.trace.frames[t.trace.frames.count - 1i64].step == last + 1i64, `the frame comes after step &{t.trace.frames[t.trace.frames.count - 1i64].step}, and the last text was step &{last + 1i64}`);
+    relay (await pump_us(t, @r, 1i64));
+    relay expect_value(t, raw the_only(Role.TextBox), "abcd");
+    drop r.ends();
+    pass NIL;
+};
+async func:out_of_range = NIL(Tester->:t) {
+    t.config.most_virtual_us = 1000000i64;
+    Room:r = raw room(COUNTER);
+    drop begin(t, @r);
+    relay (await pump_us(t, @r, 500000i64));
+    fixed int64[5]:WRONG = [-1i64, 500001i64, 9223372036854775807i64, -9223372036854775807i64, 1000001i64];
+    int64:i = 0i64;
+    while (i < 5i64) decreases (5i64 - i) {
+        Result<NIL>:e = await pump_us(t, @r, WRONG[i]);
+        if (e.is_error) { relay expect(t, e.err == ETuiClockRange, `&{WRONG[i]} us isn't a step`); }
+        relay was_blamed(t, e.is_error, "the clock can't go");
+        relay expect(t, t.now_us == 500000i64, `the clock has moved to &{t.now_us}`);
+        i = i + 1i64;
+    }
+    relay (await pump_us(t, @r, 500000i64));
+    relay expect(t, (raw clock_now_us(t)) == 1000000i64, "the whole time can be used");
+    // The frame of the last moment is one of them
+    relay (await pump(t, @r));
+    Result<NIL>:past = await pump(t, @r);
+    relay was_blamed(t, past.is_error, "the clock can't go");
+    drop r.ends();
+    pass NIL;
+};
+async func:runs_away = NIL(Tester->:t) {
+    Room:r = raw room(RESTLESS);
+    drop begin(t, @r);
+    Result<NIL>:e = await pump(t, @r);
+    if (e.is_error) { relay expect(t, e.err == ETuiTaskRunaway, "it fails because it never ends"); }
+    relay was_blamed(t, e.is_error, "times in a row");
+    drop r.ends();
+    pass NIL;
+};
+// Nothing is drawn but when the caret is seen or not seen, and after ten seconds it stays
+async func:an_hour = NIL(Tester->:t) {
+    Room:r = raw room(CODE);
+    drop begin(t, @r);
+    relay (await settle(t, @r));
+    int64:before = t.trace.frames.count;
+    relay (await pump_us(t, @r, 3600000000i64));
+    int64:n = t.trace.frames.count - before;
+    relay expect(t, (n >= 10i64) && (n <= 40i64), `&{n} frames in an hour`);
+    int64:i = before;
+    while (i < t.trace.frames.count) decreases (t.trace.frames.count - i) { relay expect(t, t.trace.frames[i].hash != t.trace.frames[i - 1i64].hash, `frame &{i + 1i64} is the same as the one before`); i = i + 1i64; }
+    relay expect(t, t.now_us >= 3600000000i64, "an hour has passed");
+    drop r.ends();
+    pass NIL;
+};
+// Frame k is at k / 60 s, and at k / 144 s for another screen: nothing adds up
+async func:frame_times = NIL(Tester->:t) {
+    fixed int64[3]:RATES = [60i64, 144i64, 1000i64];
+    int64:k = 0i64;
+    while (k < 3i64) decreases (3i64 - k) {
+        t.config.refresh_hz = RATES[k];
+        Room:r = raw room(BUSY);
+        drop begin(t, @r);
+        relay (await pump_us(t, @r, 1000000i64));
+        int64:i = 0i64;
+        while (i < t.trace.frames.count) decreases (t.trace.frames.count - i) { relay expect(t, t.trace.frames[i].at_us == ((i + 1i64) * 1000000i64) / RATES[k], `frame &{i + 1i64} at &{t.trace.frames[i].at_us} us with &{RATES[k]} Hz`); i = i + 1i64; }
+        relay expect(t, t.trace.frames.count == RATES[k], `&{t.trace.frames.count} frames in a second at &{RATES[k]} Hz`);
+        drop r.ends();
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+pub async func:run_clock = NIL(Tester->:t, string:test) {
+    if (raw is_test(test, "clock: a thousand frames")) { relay (await thousand(t)); }
+    else if (raw is_test(test, "clock: what never ends")) { relay (await never_ends(t)); }
+    else if (raw is_test(test, "clock: a timer")) { relay (await a_timer(t)); }
+    else if (raw is_test(test, "clock: order")) { relay (await in_order(t)); }
+    else if (raw is_test(test, "clock: range")) { relay (await out_of_range(t)); }
+    else if (raw is_test(test, "clock: runaway")) { relay (await runs_away(t)); }
+    else if (raw is_test(test, "clock: an hour")) { relay (await an_hour(t)); }
+    else if (raw is_test(test, "clock: frames")) { relay (await frame_times(t)); }
+    pass NIL;
+};

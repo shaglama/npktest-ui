@@ -1,0 +1,272 @@
+mod:replay_format;
+
+// An .npkreplay: what has happened to a window, the sum of each picture, and what was wrong, in one file. It can be played again on another machine, and looked at without the program.
+//
+// Everything is little-endian. 32 bytes come first: "NPKRPLY" and a 0, the version of the format (16 bits), that of the steps (16 bits), flags (32 bits; 1: the oldest pictures were left out), how many sections there are (32 bits), 32 bits of zero,
+// and XXH64 of these 24 bytes. Then the sections, each with 32 bytes before it: four letters, flags (32 bits; 1: an LZ4 frame), how long it is here and how long it is plain (64 bits each), and XXH64 of the plain bytes. What follows
+// is filled up with zeros to a multiple of 8.
+//
+//   CONF  lines `name value`: what StageConfig says, and the sum of the fonts
+//   EVNT  the steps, each as variable numbers: kind, length of the rest, and as the rest the microseconds since the step before, its deed counted from the one before, x, y, a, b, c, and then its text
+//   HASH  24 bytes for each frame: microseconds, steps before it, XXH64 of its pixels
+//   FAIL  lines: the rule, the step, and then what was said
+//   ACCS  what a screen reader is told of the window, a line for each thing
+//   REPR  the steps as a scenario
+//   FRAM  pictures as QOI: for each one its number from 1, or 0 for the golden picture it should have been, its length, and its bytes
+//
+// Whoever reads one of these trusts nothing in it: each length is looked at before memory is taken for it, and what belongs to a section that nobody knows is left alone.
+use "../../../npkcompress/src/checksum/xxhash.npk".{xxh64};
+use "../../../npkcompress/src/contracts/stream_types.npk".{CompressLimits, StepOutcome, StepStatus};
+use "../../../npkcompress/src/lz4/lz4_codec.npk".{lz4_frame_decode_all};
+use "../../../npkgui/src/system/os_files.npk".{add_all, same_text};
+use "../../../npkgui/src/ui/theme.npk".{ThemeKind};
+use "../contracts/test_types.npk".*;
+use "../store/words.npk".*;
+
+pub fixed int64:FORMAT_VERSION = 1i64;
+pub fixed int64:STEPS_VERSION = 1i64;
+pub fixed int64:HEAD = 32i64;
+pub fixed int64:MOST_FILE = 1073741824i64;
+pub fixed int64:MOST_SECTION = 268435456i64;
+pub fixed int64:MOST_STEPS = 1000000i64;
+pub fixed int64:MOST_TEXT = 1048576i64;         // of one step
+pub fixed CompressLimits:LIMITS = CompressLimits{ max_output_bytes: MOST_SECTION, max_window_bytes: 4194304i64, max_expansion_ratio: 0i64, max_members: 1i64, max_header_bytes: 4096i64, max_ticks: 0i64 };
+
+// A number of seven bits in each byte: see put_variable of replay_file.npk
+pub struct:Cursor = { int64:at; bool:bad; };
+pub func:take_variable = int64(fixed uint8[]:b, Cursor->:c) never fails {
+    uint64:v = 0u64;
+    uint64:shift = 0u64;
+    while (!c.bad) unbounded {
+        if ((c.at >= b.len) || (shift > 63u64)) { c.bad = true; break; }
+        uint8:x = b[c.at];
+        c.at = c.at + 1i64;
+        if ((shift == 63u64) && (x > 1u8)) { c.bad = true; break; }
+        v = v | (((x & 127u8) => uint64) << shift);
+        shift = shift + 7u64;
+        if (x < 128u8) { break; }
+    }
+    if (c.bad) { pass 0i64; }
+    int64:half = (v >> 1u64) =>! int64;
+    pass is ((v & 1u64) == 1u64) : -half - 1i64 : half;
+};
+
+#[derive(Copy)]
+pub enum:ReplayFault = {
+    None;
+    NotOne;                                     // it doesn't begin as one does
+    Version;                                    // made by something newer
+    StepsVersion;
+    Cut;                                        // it ends too early
+    Sum;                                        // a sum isn't right
+    TooLarge;                                   // more than any limit here
+    Packed;                                     // what was made smaller can't be unpacked to what it says
+    Wrong;                                      // a section says what can't be
+    Missing;                                    // no steps, or no configuration
+};
+pub func:fault_words = string(ReplayFault:f) never fails {
+    pick (f) {
+        (ReplayFault.None) { pass "nothing is wrong with it"; }, (ReplayFault.NotOne) { pass "it isn't an .npkreplay"; }, (ReplayFault.Version) { pass "it was written in a newer format"; }, (ReplayFault.StepsVersion) { pass "it has steps of a newer kind"; },
+        (ReplayFault.Cut) { pass "a part of it is missing"; }, (ReplayFault.Sum) { pass "it is damaged: a sum isn't right"; }, (ReplayFault.TooLarge) { pass "it is larger than anything that is made here"; }, (ReplayFault.Packed) { pass "it is damaged: a section can't be unpacked"; },
+        (ReplayFault.Wrong) { pass "it is damaged: a section says what can't be"; }, (ReplayFault.Missing) { pass "its steps or its configuration are missing"; }
+    }
+};
+#[derive(Copy)]
+pub struct:KeptPicture = { int64:number; int64:from; int64:to; };           // its bytes in `picture_bytes`. 0 is the golden picture
+pub struct:Replay = {
+    ReplayFault:fault;
+    bool:left_out;                              // the oldest pictures
+    StageConfig:config; uint64:fonts; string:suite; string:test;
+    Trace:trace;
+    List<uint8>:rule; int64:failed_step; List<uint8>:said; List<uint8>:tree; List<uint8>:story;
+    List<KeptPicture>:pictures; List<uint8>:picture_bytes;
+};
+func:empty = List<uint8>() never fails { pass (raw list_init::<uint8>(1i64)); };
+func:no_replay = Replay() never fails {
+    pass Replay{ fault: ReplayFault.None, left_out: false, config: raw stage_config(640i64, 480i64), fonts: 0u64, suite: "", test: "", trace: raw new_trace(), rule: raw empty(), failed_step: -1i64, said: raw empty(), tree: raw empty(), story: raw empty(),
+                 pictures: raw list_init::<KeptPicture>(1i64), picture_bytes: raw empty() };
+};
+func:in_range = bool(int64:v, int64:least, int64:most) pure never fails { pass (v >= least) && (v <= most); };
+// One line of the configuration. What nobody knows is from something newer, and is left alone
+func:read_setting = bool(Replay->:r, fixed uint8[]:name, fixed uint8[]:value) never fails {
+    if (raw same_text(name, string_bytes("seed"))) { HexNumber:h = raw number_of_hex(value); r.config.seed = h.value; pass h.good; }
+    if (raw same_text(name, string_bytes("fonts"))) { HexNumber:h = raw number_of_hex(value); r.fonts = h.value; pass h.good; }
+    if (raw same_text(name, string_bytes("suite"))) { r.suite = raw text_of(value); pass true; }
+    if (raw same_text(name, string_bytes("test"))) { r.test = raw text_of(value); pass true; }
+    Number:n = raw number_of(value);
+    int64:v = n.value;
+    if (raw same_text(name, string_bytes("width"))) { r.config.width = v; pass n.good && (raw in_range(v, 1i64, 8192i64)); }
+    if (raw same_text(name, string_bytes("height"))) { r.config.height = v; pass n.good && (raw in_range(v, 1i64, 8192i64)); }
+    if (raw same_text(name, string_bytes("scale"))) { r.config.scale_120 = v; pass n.good && (raw in_range(v, 60i64, 960i64)); }
+    if (raw same_text(name, string_bytes("refresh"))) { r.config.refresh_hz = v; pass n.good && (raw in_range(v, 1i64, 1000i64)); }
+    if (raw same_text(name, string_bytes("theme"))) { r.config.theme = is (v == 1i64) : ThemeKind.Light : (is (v == 2i64) : ThemeKind.Contrast : ThemeKind.Dark); pass n.good && (raw in_range(v, 0i64, 2i64)); }
+    if (raw same_text(name, string_bytes("backend"))) { r.config.backend = is (v == 1i64) : Backend.Lavapipe : (is (v == 2i64) : Backend.Both : Backend.Processor); pass n.good && (raw in_range(v, 0i64, 2i64)); }
+    if (raw same_text(name, string_bytes("level"))) { r.config.level = is (v == 1i64) : WcagLevel.AAA : WcagLevel.AA; pass n.good && (raw in_range(v, 0i64, 1i64)); }
+    if (raw same_text(name, string_bytes("still"))) { r.config.still = v == 1i64; pass n.good && (raw in_range(v, 0i64, 1i64)); }
+    if (raw same_text(name, string_bytes("rules"))) { r.config.rules = v == 1i64; pass n.good && (raw in_range(v, 0i64, 1i64)); }
+    if (raw same_text(name, string_bytes("draws"))) { r.config.draws = v == 1i64; pass n.good && (raw in_range(v, 0i64, 1i64)); }
+    pass true;
+};
+func:read_settings = bool(Replay->:r, fixed uint8[]:b) never fails {
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        int64:stop = raw line_stop(b, at);
+        int64:k = at;
+        while (k < stop) decreases (stop - k) { if (b[k] == 32u8) { break; } k = k + 1i64; }
+        if (k == stop) { pass false; }
+        if (!(raw read_setting(r, b[at...k], b[(k + 1i64)...stop]))) { pass false; }
+        at = stop + 1i64;
+    }
+    pass true;
+};
+func:read_steps = ReplayFault(Replay->:r, fixed uint8[]:b) never fails {
+    Cursor:c = Cursor{ at: 0i64, bad: false };
+    int64:at_us = 0i64;
+    int64:atom = 0i64;
+    while (c.at < b.len) unbounded {
+        int64:kind = raw take_variable(b, @c);
+        int64:length = raw take_variable(b, @c);
+        if (c.bad || (length < 7i64) || (length > b.len - c.at)) { pass ReplayFault.Wrong; }
+        if (r.trace.steps.count >= MOST_STEPS) { pass ReplayFault.TooLarge; }
+        fixed uint8[]:p = b[c.at...(c.at + length)];
+        c.at = c.at + length;
+        Cursor:q = Cursor{ at: 0i64, bad: false };
+        int64:later = raw take_variable(p, @q);
+        int64:next = raw take_variable(p, @q);
+        UiStep:s = raw plain_step(kind);
+        s.x = raw take_variable(p, @q); s.y = raw take_variable(p, @q); s.a = raw take_variable(p, @q); s.b = raw take_variable(p, @q); s.c = raw take_variable(p, @q);
+        if (q.bad || !(raw in_range(kind, 1i64, LAST_STEP)) || !(raw in_range(later, 0i64, r.config.most_virtual_us)) || !(raw in_range(next, 0i64, MOST_STEPS))) { pass ReplayFault.Wrong; }
+        if (p.len - q.at > MOST_TEXT) { pass ReplayFault.TooLarge; }
+        if (!(raw is_possible(@s))) { pass ReplayFault.Wrong; }
+        at_us = at_us + later;
+        atom = atom + next;
+        if (!(raw in_range(at_us, 0i64, r.config.most_virtual_us))) { pass ReplayFault.Wrong; }
+        s.at_us = at_us;
+        s.atom = atom;
+        s.from = r.trace.bytes.count;
+        drop add_all(@r.trace.bytes, p[q.at...p.len]);
+        s.to = r.trace.bytes.count;
+        drop list_push(@r.trace.steps, s);
+    }
+    pass ReplayFault.None;
+};
+fixed int64:FAR = 1073741824i64;
+// Numbers that a window can have got
+func:is_possible = bool(UiStep->:s) pure never fails {
+    if (s.kind == STEP_DEED) { pass (s.b >= 0i64) && (s.b <= 255i64); }
+    if (!((s.x > -FAR) && (s.x < FAR) && (s.y > -FAR) && (s.y < FAR))) { pass false; }
+    if (s.kind == STEP_TIME) { pass (s.a >= 0i64) && (s.a <= 86400000000i64) && (s.b >= 0i64) && (s.b <= 1i64); }
+    if (s.kind == STEP_RESIZE) { pass (s.a >= 1i64) && (s.a <= 8192i64) && (s.b >= 1i64) && (s.b <= 8192i64); }
+    if (s.kind == STEP_SCALE) { pass (s.a >= 60i64) && (s.a <= 960i64); }
+    pass (s.a > -FAR) && (s.a < FAR) && (s.b > -FAR) && (s.b < FAR) && (s.c > -FAR) && (s.c < FAR);
+};
+func:read_frames = ReplayFault(Replay->:r, fixed uint8[]:b) never fails {
+    if ((b.len % 24i64) != 0i64) { pass ReplayFault.Wrong; }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint64:at = raw number_at(b, i, 8i64);
+        uint64:step = raw number_at(b, i + 8i64, 8i64);
+        if ((at > 1000000000000000u64) || (step > 1000000000000u64)) { pass ReplayFault.Wrong; }
+        drop list_push(@r.trace.frames, FrameMark{ at_us: at =>! int64, step: step =>! int64, hash: raw number_at(b, i + 16i64, 8i64) });
+        i = i + 24i64;
+    }
+    pass ReplayFault.None;
+};
+func:read_failure = ReplayFault(Replay->:r, fixed uint8[]:b) never fails {
+    int64:a = raw line_stop(b, 0i64);
+    if (a >= b.len) { pass ReplayFault.Wrong; }
+    int64:e = raw line_stop(b, a + 1i64);
+    if ((e >= b.len) || (a == 0i64)) { pass ReplayFault.Wrong; }
+    Number:n = raw number_of(b[(a + 1i64)...e]);
+    if (!n.good) { pass ReplayFault.Wrong; }
+    r.failed_step = n.value;
+    drop add_all(@r.rule, b[0i64...a]);
+    drop add_all(@r.said, b[(e + 1i64)...b.len]);
+    pass ReplayFault.None;
+};
+func:read_pictures = ReplayFault(Replay->:r, fixed uint8[]:b) never fails {
+    Cursor:c = Cursor{ at: 0i64, bad: false };
+    while (c.at < b.len) unbounded {
+        int64:number = raw take_variable(b, @c);
+        int64:length = raw take_variable(b, @c);
+        if (c.bad || (number < 0i64) || (length < 0i64) || (length > b.len - c.at)) { pass ReplayFault.Wrong; }
+        drop list_push(@r.pictures, KeptPicture{ number: number, from: c.at, to: c.at + length });
+        c.at = c.at + length;
+    }
+    drop add_all(@r.picture_bytes, b);
+    pass ReplayFault.None;
+};
+func:read_section = ReplayFault(Replay->:r, int64:which, fixed uint8[]:plain) never fails {
+    pick (which) {
+        (0i64) { pass is (raw read_settings(r, plain)) : ReplayFault.None : ReplayFault.Wrong; },
+        (1i64) { pass (raw read_steps(r, plain)); },
+        (2i64) { pass (raw read_frames(r, plain)); },
+        (3i64) { pass (raw read_failure(r, plain)); },
+        (4i64) { drop add_all(@r.tree, plain); pass ReplayFault.None; },
+        (5i64) { drop add_all(@r.story, plain); pass ReplayFault.None; },
+        (*) { pass (raw read_pictures(r, plain)); }
+    }
+};
+fixed string[7]:TAGS = ["CONF", "EVNT", "HASH", "FAIL", "ACCS", "REPR", "FRAM"];
+func:read_into = ReplayFault(Replay->:r, fixed uint8[]:b) never fails {
+    if (b.len < 8i64) { pass ReplayFault.NotOne; }
+    if (!(raw same_text(b[0i64...7i64], string_bytes("NPKRPLY"))) || (b[7i64] != 0u8)) { pass ReplayFault.NotOne; }
+    if (b.len < HEAD) { pass ReplayFault.Cut; }
+    if (b.len > MOST_FILE) { pass ReplayFault.TooLarge; }
+    if ((raw number_at(b, 8i64, 2i64)) != (FORMAT_VERSION =>! uint64)) { pass ReplayFault.Version; }
+    if ((raw number_at(b, 24i64, 8i64)) != (raw xxh64(b[0i64...24i64], 0u64))) { pass ReplayFault.Sum; }
+    uint64:steps = raw number_at(b, 10i64, 2i64);
+    if ((steps == 0u64) || (steps > (STEPS_VERSION =>! uint64))) { pass ReplayFault.StepsVersion; }
+    r.left_out = ((raw number_at(b, 12i64, 4i64)) & 1u64) == 1u64;
+    int64:sections = (raw number_at(b, 16i64, 4i64)) =>! int64;
+    bool[7]:met = [];
+    int64:at = HEAD;
+    while (sections > 0i64) decreases sections {
+        sections = sections - 1i64;
+        if (b.len - at < HEAD) { pass ReplayFault.Cut; }
+        bool:packed = ((raw number_at(b, at + 4i64, 4i64)) & 1u64) == 1u64;
+        uint64:here = raw number_at(b, at + 8i64, 8i64);
+        uint64:plain = raw number_at(b, at + 16i64, 8i64);
+        uint64:sum = raw number_at(b, at + 24i64, 8i64);
+        int64:which = 0i64;
+        while (which < 7i64) decreases (7i64 - which) { if (raw same_text(b[at...(at + 4i64)], string_bytes(TAGS[which]))) { break; } which = which + 1i64; }
+        at = at + HEAD;
+        if (here > ((b.len - at) =>! uint64)) { pass ReplayFault.Cut; }
+        int64:length = here =>! int64;
+        int64:next = at + ((length + 7i64) & ~7i64);
+        if (which < 7i64) {
+            if (plain > (MOST_SECTION =>! uint64)) { pass ReplayFault.TooLarge; }
+            if (met[which]) { pass ReplayFault.Wrong; }
+            met[which] = true;
+            int64:full = plain =>! int64;
+            ReplayFault:f = ReplayFault.None;
+            if (packed) {
+                // LZ4 can't make more than 255 bytes out of one
+                if (full / 256i64 > length) { pass ReplayFault.Packed; }
+                buffer:o = buffer_new(full);
+                StepOutcome:s = raw lz4_frame_decode_all(LIMITS, b[at...(at + length)], o[0i64...full]);
+                if ((s.status != StepStatus.StreamDone) || (s.bytes_written != full) || (s.bytes_read != length)) { pass ReplayFault.Packed; }
+                if ((raw xxh64(o[0i64...full], 0u64)) != sum) { pass ReplayFault.Sum; }
+                f = raw read_section(r, which, o[0i64...full]);
+            }
+            else {
+                if (full != length) { pass ReplayFault.Wrong; }
+                if ((raw xxh64(b[at...(at + length)], 0u64)) != sum) { pass ReplayFault.Sum; }
+                f = raw read_section(r, which, b[at...(at + length)]);
+            }
+            if (f != ReplayFault.None) { pass f; }
+        }
+        if ((next > b.len) && (sections > 0i64)) { pass ReplayFault.Cut; }
+        at = next;
+    }
+    pass is (met[0i64] && met[1i64] && met[2i64]) : ReplayFault.None : ReplayFault.Missing;
+};
+// What is in such a file, or why it can't be read. Nothing of a damaged one is given
+pub func:read_replay = Replay(fixed uint8[]:file) never fails {
+    Replay:r = raw no_replay();
+    ReplayFault:f = raw read_into(@r, file);
+    if (f == ReplayFault.None) { pass move(r); }
+    Replay:n = raw no_replay();
+    n.fault = f;
+    pass move(n);
+};

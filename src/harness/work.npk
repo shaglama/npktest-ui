@@ -1,0 +1,71 @@
+mod:work;
+
+// What a program has its threads do: files that are read and written, folders, pictures. In a test one thing is done after the other, in the order in which they were asked for, and when the test says so; what the window shows until then can be looked at, too.
+// Each has a thread of its own for as long as it takes, and the program hears of it only when all of it is there, so that it is the same each time.
+use "../../../npkgui/src/app/background.npk".{background_turn};
+use "../../../npkgui/src/app/program.npk".{Program, WorkerEnds, WaitFile};
+use "../../../npkgui/src/system/os_files.npk".{answer_of, close_it};
+use "../contracts/test_types.npk".*;
+use "./steps.npk".*;
+use "./tester.npk".*;
+
+fixed int64:SYS_POLL = 7i64;
+fixed int64:SYS_PIPE2 = 293i64;
+fixed int64:ALWAYS = 9223372036854775807i64;
+fixed int64:MOST_TURNS = 10000i64;
+func:put_waiting = NIL(uint8[]:b, int64:i, int64:file, int64:events) never fails {
+    int64:k = 0i64;
+    while (k < 4i64) decreases (4i64 - k) { b[(8i64 * i) + k] = ((file >> (8i64 * k)) & 255i64) =>! uint8; k = k + 1i64; }
+    b[(8i64 * i) + 4i64] = events =>! uint8;
+    pass NIL;
+};
+// Something waits to be done
+pub func:has_work<P: Program> = bool(P->:p) never fails {
+    WorkerEnds:w = raw p.workers();
+    if (w.jobs < 0i64) { pass false; }
+    buffer:b = buffer_new(8i64);
+    drop put_waiting(b[0i64...8i64], 0i64, w.jobs, 1i64);
+    if ((raw answer_of(sys(SYS_POLL, b[0i64...8i64].ptr, 1i64, 0i64))) < 1i64) { pass false; }
+    pass (b[6i64] & 1u8) == 1u8;
+};
+// Waits until something has come for the program, or the thread is done. Whether it is
+func:wait_for_thread<P: Program> = bool(P->:p, int64:bell) never fails {
+    List<WaitFile>:l = raw list_init::<WaitFile>(4i64);
+    drop p.files(@l);
+    buffer:b = buffer_new(8i64 * (l.count + 1i64));
+    drop put_waiting(b[0i64...b.len], 0i64, bell, 1i64);
+    int64:i = 0i64;
+    while (i < l.count) decreases (l.count - i) { drop put_waiting(b[0i64...b.len], i + 1i64, l[i].file, (is (l[i].reads) : 1i64 : 0i64) | (is (l[i].writes) : 4i64 : 0i64)); i = i + 1i64; }
+    discard(raw answer_of(sys(SYS_POLL, b[0i64...b.len].ptr, l.count + 1i64, 1000i64)));
+    pass b[6i64] != 0u8;
+};
+pub async func:work_once<P: Program> = NIL(Tester->:t, P->:p) {
+    WorkerEnds:w = raw p.workers();
+    int32[2]:ends = [-1i32, -1i32];
+    discard(raw answer_of(sys(SYS_PIPE2, ends[0i64...2i64].ptr, 524288i64)));
+    int64:bell = ends[0i64] => int64;
+    drop background_turn(w.jobs, w.done, ends[1i64] => int64);
+    while (true) unbounded {
+        bool:done = raw wait_for_thread(p, bell);
+        discard(raw p.tend(ALWAYS));
+        if (done) { break; }
+    }
+    drop close_it(bell);
+    drop view_again(t, p);
+    pass NIL;
+};
+// The first thing of those that wait, if there is one
+pub async func:work_step<P: Program> = NIL(Tester->:t, P->:p) {
+    drop trace_time(t, false);
+    drop new_deed(t);
+    drop trace_step(t, raw plain_step(STEP_WORK), string_bytes(""));
+    if (raw has_work(p)) { relay (await work_once(t, p)); }
+    pass NIL;
+};
+// Everything that the program has asked for, and what it asks for then
+pub async func:let_work<P: Program> = NIL(Tester->:t, P->:p) {
+    int64:turns = MOST_TURNS;
+    while ((turns > 0i64) && (raw has_work(p))) decreases turns { turns = turns - 1i64; relay (await work_step(t, p)); }
+    if (turns == 0i64) { if (t.rule.count == 0i64) { drop blame(t, "runaway", `the program has had &{MOST_TURNS} things done in the background, and still asks for more`); } }
+    pass NIL;
+};

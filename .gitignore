@@ -1,1 +1,5 @@
 .internal
+__pycache__/
+/goldens/.pending/
+/test-results/
+/build/

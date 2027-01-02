@@ -1,0 +1,98 @@
+mod:t_corpus;
+
+// Draws a sheet with everything that two renderers draw each in their own way, as it should be and with a small thing wrong, and writes the pictures into the folder `pictures`. tests/tui11_corpus.py compares them.
+use "../../npkgui/src/api/npkgui_api.npk".*;
+use "../src/api/npktest_ui_api.npk".*;
+use "../src/store/confined.npk".{make_root, write_inside};
+use "../src/store/picture_files.npk".{PictureBytes, png_of};
+
+fixed int64:RIGHT = 0i64;
+fixed int64:BORDER = 1i64;                      // a button stands one pixel further to the right
+fixed int64:DOT = 2i64;                         // a dot of 6 x 6 is missing
+fixed string[3]:KINDS = ["right", "border", "dot"];
+// Flat colours, slopes and circles, a line with round ends, something that one can see through, and two gradients
+fixed string:SHAPES = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 440 90' width='440' height='90'><defs><linearGradient id='a'><stop offset='0' stop-color='#1b6ac9'/><stop offset='1' stop-color='#f2b544'/></linearGradient><radialGradient id='b'><stop offset='0' stop-color='#fff'/><stop offset='1' stop-color='#a02c5a'/></radialGradient></defs><rect x='4' y='8' width='120' height='70' rx='12' fill='url(#a)'/><circle cx='176' cy='43' r='36' fill='url(#b)'/><path d='M226 76 L262 10 L298 76 Z' fill='#2e9e6b'/><path d='M310 70 C330 0 350 90 372 14' fill='none' stroke='#d9480f' stroke-width='6' stroke-linecap='round'/><g opacity='0.5'><circle cx='396' cy='36' r='24' fill='#7048e8'/><circle cx='412' cy='54' r='24' fill='#f03e3e'/></g></svg>";
+struct:Sheet = { int64:kind; DrawingId:shapes; bool:tried; };
+func:ink = NIL(Ui->:ui, uint32:paper, uint32:color) never fails {
+    Look:l = raw look(raw row_style(14i64));
+    l.back = paper;
+    l.box.padding = raw all_sides(8i64);
+    l.box.shrink = 0i64;
+    discard(raw open_box(ui, l));
+        fixed int64[4]:SIZES = [11i64, 14i64, 20i64, 32i64];
+        int64:i = 0i64;
+        while (i < 4i64) decreases (4i64 - i) {
+            TextLook:t = raw text_look(ui);
+            t.size = SIZES[i]; t.color = color; t.weight = is (i == 1i64) : 600i64 : 400i64; t.wrap = TextWrap.None;
+            drop numbered(ui, i);
+            discard(raw put_text(ui, string_bytes("Rag & bone"), t));
+            i = i + 1i64;
+        }
+    drop close_box(ui);
+    pass NIL;
+};
+impl:Sheet:Program = {
+    func:view = NIL(Sheet->:self, Ui->:ui) never fails {
+        drop title_bar(ui, "Sheet", raw frame_of(ui));
+        if (!self.tried) { self.tried = true; self.shapes = raw load_drawing(ui, string_bytes(SHAPES)); }
+        Look:all = raw look(raw fill_style(raw column_style(10i64)));
+        all.box.padding = raw all_sides(16i64);
+        all.box.across = Place.Start;
+        discard(raw open_box(ui, all));
+            // In colours of their own: the driver finds them again by these
+            drop ink(ui, 4294901244u32, 4279246896u32);
+            drop named(ui, "dark");
+            drop ink(ui, 4279243800u32, 4293455088u32);
+            drop row(ui, 12i64);
+                discard(raw main_button(ui, "Accept"));
+                Look:b = raw look(raw box_style());
+                b.back = ui.theme.raised; b.line = ui.theme.line_strong; b.radius = 6i64;
+                b.box.width = raw px(90i64); b.box.height = raw px(34i64); b.box.shrink = 0i64; b.box.border = raw all_sides(1i64);
+                int64:off = is (self.kind == BORDER) : 64i64 : 0i64;
+                b.box.margin = Sides{ left: off, top: 0i64, right: -off, bottom: 0i64 };
+                discard(raw put_box(ui, b));
+                Look:s = raw look(raw box_style());
+                s.back = ui.theme.raised; s.radius = 10i64; s.raise = 3i64;
+                s.box.width = raw px(70i64); s.box.height = raw px(34i64); s.box.shrink = 0i64; s.box.margin = raw all_sides(8i64);
+                discard(raw put_box(ui, s));
+                Look:d = raw look(raw box_style());
+                d.back = is (self.kind == DOT) : 0u32 : ui.theme.bad;
+                d.radius = 3i64;
+                d.box.width = raw px(6i64); d.box.height = raw px(6i64); d.box.shrink = 0i64;
+                discard(raw put_box(ui, d));
+                drop icon(ui, "folder", 16i64, ui.theme.text);
+                drop icon(ui, "heart", 24i64, ui.theme.accent_text);
+                drop icon(ui, "clock", 32i64, ui.theme.soft);
+            drop close_box(ui);
+            drop drawing(ui, "Shapes", self.shapes, 440i64, 90i64);
+        drop close_box(ui);
+        pass NIL;
+    };
+};
+pub struct:Corpus = { int64:none; };
+impl:Corpus:Suite = {
+    func:name = string(Corpus->:self) never fails { pass "corpus"; };
+    func:tests = string(Corpus->:self) never fails { pass "dark-100\nlight-100\ncontrast-100\ndark-125\nlight-150\ndark-200"; };
+    async func:run = NIL(Corpus->:self, Tester->:t, string:test) {
+        t.config.width = 480i64; t.config.height = 340i64;
+        t.config.rules = false;
+        if ((raw is_test(test, "light-100")) || (raw is_test(test, "light-150"))) { t.config.theme = ThemeKind.Light; }
+        if (raw is_test(test, "contrast-100")) { t.config.theme = ThemeKind.Contrast; }
+        if (raw is_test(test, "dark-125")) { t.config.scale_120 = 150i64; }
+        if (raw is_test(test, "light-150")) { t.config.scale_120 = 180i64; }
+        if (raw is_test(test, "dark-200")) { t.config.scale_120 = 240i64; }
+        drop make_root("pictures");
+        int64:k = 0i64;
+        while (k < 3i64) decreases (3i64 - k) {
+            Sheet:s = Sheet{ kind: k, shapes: NO_DRAWING, tried: false };
+            drop begin(t, @s);
+            relay (await settle(t, @s));
+            relay expect(t, s.shapes.id >= 0i64, "the drawing can be read");
+            PictureBytes:p = raw png_of(t.pixels[0i64...(4i64 * t.wide * t.high)], t.wide, t.high);
+            relay expect(t, p.good && (raw write_inside("pictures", `&{test}.&{KINDS[k]}.png`, p.bytes[0i64...p.length])), "the picture is written");
+            drop s.ends();
+            k = k + 1i64;
+        }
+        pass NIL;
+    };
+};

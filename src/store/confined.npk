@@ -1,0 +1,175 @@
+mod:confined;
+
+// Files of one folder, and of nothing outside of it: what names them comes from tests, bundles and archives. The kernel itself goes the way, by openat2, and refuses each part that is a link, and each that would lead out; to look at a name first and to open it then would be too late.
+use "../../../npkgui/src/system/os_files.npk".{answer_of, path_bytes, close_it, read_at, facts_of, FileFacts, FileKind, WholeFile, Folder, read_folder, make_folder};
+
+fixed int64:SYS_WRITE = 1i64;
+fixed int64:SYS_FSYNC = 74i64;
+fixed int64:SYS_GETTID = 186i64;
+fixed int64:SYS_OPENAT = 257i64;
+fixed int64:SYS_MKDIRAT = 258i64;
+fixed int64:SYS_UNLINKAT = 263i64;
+fixed int64:SYS_RENAMEAT = 264i64;
+fixed int64:SYS_OPENAT2 = 437i64;
+fixed int64:HERE = -100i64;                     // AT_FDCWD
+fixed int64:CLOSES = 524288i64;                 // O_CLOEXEC
+fixed int64:READS = 526336i64;                  // O_CLOEXEC | O_NONBLOCK: a pipe would be waited for otherwise
+fixed int64:AS_FOLDER = 2686976i64;             // O_PATH | O_DIRECTORY | O_CLOEXEC
+fixed int64:AS_NAME = 2752512i64;               // O_PATH | O_NOFOLLOW | O_CLOEXEC: the thing itself, and if it is a link then that
+fixed int64:WRITES = 524481i64;                 // O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC
+fixed int64:RESOLVE = 14i64;                    // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+pub fixed int64:LONGEST_NAME = 1024i64;
+
+// A name that can be in a folder: parts with a / between them, none of which is empty, . or ..
+pub func:is_inner_name = bool(fixed uint8[]:name) never fails {
+    if ((name.len == 0i64) || (name.len > LONGEST_NAME)) { pass false; }
+    int64:from = 0i64;
+    int64:i = 0i64;
+    while (i <= name.len) decreases (name.len + 1i64 - i) {
+        bool:stop = i == name.len;
+        if (!stop) { if (name[i] == 0u8) { pass false; } stop = name[i] == 47u8; }
+        if (stop) {
+            int64:n = i - from;
+            if (n == 0i64) { pass false; }
+            if ((n == 1i64) && (name[from] == 46u8)) { pass false; }
+            if ((n == 2i64) && (name[from] == 46u8)) { if (name[from + 1i64] == 46u8) { pass false; } }
+            from = i + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass true;
+};
+func:open_root = int64(string:root) never fails { buffer:p = raw path_bytes(string_bytes(root)); pass (raw answer_of(sys(SYS_OPENAT, HERE, p[0i64...p.len].ptr, AS_FOLDER, 0i64))); };
+func:put_64 = NIL(uint8[]:b, int64:at, int64:v) never fails { int64:i = 0i64; while (i < 8i64) decreases (8i64 - i) { b[at + i] = ((v >> (8i64 * i)) & 255i64) =>! uint8; i = i + 1i64; } pass NIL; };
+// -1 when there is no such thing, or when the way to it isn't straight
+func:open_in = int64(int64:folder, fixed uint8[]:name, int64:flags, int64:mode) never fails {
+    if ((folder < 0i64) || !(raw is_inner_name(name))) { pass -1i64; }
+    buffer:p = raw path_bytes(name);
+    buffer:how = buffer_new(24i64);
+    drop put_64(how[0i64...24i64], 0i64, flags);
+    drop put_64(how[0i64...24i64], 8i64, mode);
+    drop put_64(how[0i64...24i64], 16i64, RESOLVE);
+    // Something else was moved while the kernel looked: EAGAIN
+    int64:turns = 8i64;
+    while (turns > 0i64) decreases turns {
+        turns = turns - 1i64;
+        int64:f = raw answer_of(sys(SYS_OPENAT2, folder, p[0i64...p.len].ptr, how[0i64...24i64].ptr, 24i64));
+        if (f >= 0i64) { pass f; }
+    }
+    pass -1i64;
+};
+func:last_part = int64(fixed uint8[]:name) never fails { int64:i = name.len; while (i > 0i64) decreases i { if (name[i - 1i64] == 47u8) { pass i; } i = i - 1i64; } pass 0i64; };
+// The folder that `name` is in, to be closed; `makes`: and made, if it isn't there
+func:folder_of = int64(string:root, fixed uint8[]:name, bool:makes) never fails {
+    if (!(raw is_inner_name(name))) { pass -1i64; }
+    int64:at = raw open_root(root);
+    int64:stop = raw last_part(name);
+    int64:from = 0i64;
+    int64:i = 0i64;
+    while ((i < stop) && (at >= 0i64)) decreases (stop - i) {
+        if (name[i] == 47u8) {
+            fixed uint8[]:part = name[from...i];
+            if (makes) { buffer:p = raw path_bytes(part); discard(raw answer_of(sys(SYS_MKDIRAT, at, p[0i64...p.len].ptr, 493i64))); }
+            int64:next = raw open_in(at, part, AS_FOLDER, 0i64);
+            drop close_it(at);
+            at = next;
+            from = i + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass at;
+};
+pub func:make_root = NIL(string:root) never fails { drop make_folder(string_bytes(root)); pass NIL; };
+// A plain file of up to `most` bytes
+pub func:read_inside = WholeFile(string:root, string:name, int64:most) never fails {
+    int64:folder = raw open_root(root);
+    int64:file = raw open_in(folder, string_bytes(name), READS, 0i64);
+    drop close_it(folder);
+    FileFacts:f = raw facts_of(file);
+    if ((f.kind != FileKind.Plain) || (f.size > most) || (f.size < 0i64)) { drop close_it(file); pass WholeFile{ good: false, bytes: buffer_new(0i64) }; }
+    buffer:b = buffer_new(f.size);
+    int64:n = raw read_at(file, 0i64, b[0i64...f.size]);
+    drop close_it(file);
+    pass WholeFile{ good: n == f.size, bytes: move(b) };
+};
+pub func:is_there = bool(string:root, string:name) never fails {
+    int64:folder = raw open_root(root);
+    int64:file = raw open_in(folder, string_bytes(name), AS_NAME, 0i64);
+    drop close_it(folder);
+    drop close_it(file);
+    pass file >= 0i64;
+};
+func:write_all = bool(int64:file, fixed uint8[]:from) never fails {
+    int64:done = 0i64;
+    while (done < from.len) decreases (from.len - done) {
+        fixed uint8[]:left = from[done...from.len];
+        int64:n = raw answer_of(sys(SYS_WRITE, file, left.ptr =>! uint8->, left.len));
+        if (n <= 0i64) { pass false; }
+        done = done + n;
+    }
+    pass true;
+};
+// Whether something may be put there: nothing, or a plain file, but no link
+func:may_take = bool(int64:folder, fixed uint8[]:part) never fails {
+    int64:there = raw open_in(folder, part, AS_NAME, 0i64);
+    if (there < 0i64) { pass true; }
+    FileFacts:f = raw facts_of(there);
+    drop close_it(there);
+    pass f.kind == FileKind.Plain;
+};
+// A file that is there as a whole or not at all, and the folders that it is in
+pub func:write_inside = bool(string:root, string:name, fixed uint8[]:bytes) never fails {
+    fixed uint8[]:b = string_bytes(name);
+    int64:folder = raw folder_of(root, b, true);
+    if (folder < 0i64) { pass false; }
+    fixed uint8[]:part = b[(raw last_part(b))...b.len];
+    if (!(raw may_take(folder, part))) { drop close_it(folder); pass false; }
+    string:beside = `.new-&{raw answer_of(sys(SYS_GETTID))}`;
+    buffer:from = raw path_bytes(string_bytes(beside));
+    buffer:to = raw path_bytes(part);
+    // One that was left behind by a thread with the same number
+    discard(raw answer_of(sys(SYS_UNLINKAT, folder, from[0i64...from.len].ptr, 0i64)));
+    int64:file = raw open_in(folder, string_bytes(beside), WRITES, 420i64);
+    bool:good = file >= 0i64;
+    if (good) { good = raw write_all(file, bytes); }
+    if (good) { discard(raw answer_of(sys(SYS_FSYNC, file))); }
+    drop close_it(file);
+    if (good) { good = (raw answer_of(sys(SYS_RENAMEAT, folder, from[0i64...from.len].ptr, folder, to[0i64...to.len].ptr))) >= 0i64; }
+    if (!good) { discard(raw answer_of(sys(SYS_UNLINKAT, folder, from[0i64...from.len].ptr, 0i64))); }
+    drop close_it(folder);
+    pass good;
+};
+pub func:remove_inside = bool(string:root, string:name) never fails {
+    fixed uint8[]:b = string_bytes(name);
+    int64:folder = raw folder_of(root, b, false);
+    if (folder < 0i64) { pass false; }
+    buffer:p = raw path_bytes(b[(raw last_part(b))...b.len]);
+    bool:good = (raw answer_of(sys(SYS_UNLINKAT, folder, p[0i64...p.len].ptr, 0i64))) >= 0i64;
+    drop close_it(folder);
+    pass good;
+};
+pub func:move_inside = bool(string:root, string:from, string:to) never fails {
+    fixed uint8[]:a = string_bytes(from);
+    fixed uint8[]:b = string_bytes(to);
+    int64:old_place = raw folder_of(root, a, false);
+    int64:new_place = raw folder_of(root, b, true);
+    bool:good = (old_place >= 0i64) && (new_place >= 0i64);
+    if (good) { good = (raw may_take(old_place, a[(raw last_part(a))...a.len])) && (raw may_take(new_place, b[(raw last_part(b))...b.len])); }
+    if (good) {
+        buffer:p = raw path_bytes(a[(raw last_part(a))...a.len]);
+        buffer:q = raw path_bytes(b[(raw last_part(b))...b.len]);
+        good = (raw answer_of(sys(SYS_RENAMEAT, old_place, p[0i64...p.len].ptr, new_place, q[0i64...q.len].ptr))) >= 0i64;
+    }
+    drop close_it(old_place);
+    drop close_it(new_place);
+    pass good;
+};
+// What is in a folder of it, or in itself when `name` is "". Links are FileKind.Other
+pub func:list_inside = Folder(string:root, string:name, int64:most) never fails {
+    int64:folder = raw open_root(root);
+    if (string_bytes(name).len > 0i64) { int64:inner = raw open_in(folder, string_bytes(name), AS_FOLDER, 0i64); drop close_it(folder); folder = inner; }
+    string:path = is (folder >= 0i64) : `/proc/self/fd/&{folder}` : "/proc/self/fd/-1";
+    Folder:f = raw read_folder(string_bytes(path), most);
+    drop close_it(folder);
+    pass move(f);
+};

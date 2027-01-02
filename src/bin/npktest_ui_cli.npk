@@ -1,0 +1,248 @@
+mod:npktest_ui_cli;
+
+// npktest-ui: what a person does between two runs of a suite. It takes or refuses golden pictures, shows what two pictures have different, opens an .npkreplay without the program that it is of, and looks on while a suite runs.
+use "../../../npkgui/src/system/os_files.npk".{add_all, answer_of, make_folder, read_whole, same_text, WholeFile, write_whole};
+use "../../../npkgui/src/ui/theme.npk".{ThemeKind};
+use "../contracts/test_types.npk".*;
+use "../fuzz_replay/replay_format.npk".*;
+use "../fuzz_replay/watch_client.npk".*;
+use "../perceptual/frame_diff.npk".{DiffVerdict, tolerance_of};
+use "../perceptual/golden_store.npk".*;
+use "../perceptual/heat_picture.npk".{Comparison, compare_all};
+use "../store/confined.npk".{is_there};
+use "../store/picture_files.npk".{PictureBytes, PlainPicture, picture_from, png_of};
+use "../store/words.npk".*;
+
+fixed int64:SYS_WRITE = 1i64;
+fixed int32:GOOD = 0i32;
+fixed int32:DIFFERENT = 1i32;                   // or damaged, or not there
+fixed int32:USAGE = 2i32;
+fixed string:HELP = "npktest-ui goldens list                      every golden picture, and what it is like\nnpktest-ui goldens pending                   pictures that wait for somebody to look at them\nnpktest-ui goldens accept [PATTERN]          takes those that wait, or only those with names like this: * stands for anything\nnpktest-ui goldens refuse [PATTERN]          throws them away\nnpktest-ui goldens check                     whether each picture is there and is the one that the list says\n    --goldens=FOLDER                         where they are, when not in goldens/\nnpktest-ui compare A.png B.png               what an eye sees different. Ends with 1 when it is too much\n    --profile=exact|tolerant|cross-backend   how much is too much (exact)\n    --out=FILE.png                           both, and where they differ, next to each other\nnpktest-ui show FILE.npkreplay               what has happened, what was wrong, and what the window had in it\n    --pictures=FOLDER                        and its pictures, as PNG\nnpktest-ui watch SOCKET --pictures=FOLDER    the pictures of a suite that runs with --here --watch=SOCKET, as they are drawn";
+
+func:write_out = NIL(int64:file, fixed uint8[]:b) never fails {
+    int64:done = 0i64;
+    while (done < b.len) decreases (b.len - done) {
+        fixed uint8[]:left = b[done...b.len];
+        int64:n = raw answer_of(sys(SYS_WRITE, file, left.ptr =>! uint8->, left.len));
+        if (n <= 0i64) { break; }
+        done = done + n;
+    }
+    pass NIL;
+};
+func:tell = NIL(string:s) never fails { List<uint8>:o = raw copied(string_bytes(s)); drop list_push(@o, 10u8); drop write_out(1i64, o[0i64...o.count]); pass NIL; };
+func:complain = NIL(string:s) never fails { string:l = `npktest-ui: &{s}&{"\n"}`; drop write_out(2i64, string_bytes(l)); pass NIL; };
+// Text of a file, which may have anything in it: no byte of it tells the terminal to do something
+func:tell_text = NIL(fixed uint8[]:b) never fails {
+    List<uint8>:o = raw list_init::<uint8>(b.len + 1i64);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop list_push(@o, is ((b[i] != 10u8) && (raw is_control(b, i))) : 32u8 : b[i]); i = i + 1i64; }
+    if (o.count > 0i64) { if (o[o.count - 1i64] != 10u8) { drop list_push(@o, 10u8); } }
+    drop write_out(1i64, o[0i64...o.count]);
+    pass NIL;
+};
+
+// --- What was asked
+struct:Asked = { List<string>:words; string:goldens; string:profile; string:out; string:pictures; string:odd; };
+func:setting = bool(fixed uint8[]:a, string:front, string->:into) never fails {
+    fixed uint8[]:f = string_bytes(front);
+    if (!(raw begins_with(a, f))) { pass false; }
+    <-into = raw owned(a[f.len...a.len]);
+    pass true;
+};
+func:read_args = Asked(cstring[]:args) never fails {
+    Asked:q = Asked{ words: raw list_init::<string>(4i64), goldens: "goldens", profile: "exact", out: "", pictures: "", odd: "" };
+    int64:i = 1i64;
+    while (i < args.len) decreases (args.len - i) {
+        string:s = string_concat(string_from_bytes(args[i].ptr, args[i].len), "");
+        i = i + 1i64;
+        List<uint8>:own = raw copied(string_bytes(s));
+        fixed uint8[]:a = own[0i64...own.count];
+        if ((raw setting(a, "--goldens=", @q.goldens)) || (raw setting(a, "--profile=", @q.profile)) || (raw setting(a, "--out=", @q.out)) || (raw setting(a, "--pictures=", @q.pictures))) { continue; }
+        if (raw begins_with(a, string_bytes("--"))) { q.odd = raw text_of(a); } else { drop list_push(@q.words, raw owned(a)); }
+    }
+    pass move(q);
+};
+func:is_word = bool(Asked->:q, int64:n, string:w) never fails { if (n >= q.words.count) { pass false; } pass (raw same_text(string_bytes(q.words[n]), string_bytes(w))); };
+func:word_or = string(Asked->:q, int64:n, string:other) never fails { pass is (n < q.words.count) : string_concat(q.words[n], "") : string_concat(other, ""); };
+
+// --- Golden pictures
+func:tell_goldens = NIL(Manifest->:m) never fails {
+    int64:i = 0i64;
+    while (i < m.order.count) decreases (m.order.count - i) {
+        Golden->:g = @m.lines[m.order[i]];
+        string:why = is (string_bytes(g.why).len > 0i64) : `, near: &{g.why}` : "";
+        string:l = `&{g.path}  &{g.width} x &{g.height}&{why}`;
+        drop tell_text(string_bytes(l));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:refuse_goldens = int64(string:root, string:pattern) never fails {
+    Manifest:p = raw pending_goldens(root);
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < p.order.count) decreases (p.order.count - i) {
+        string:path = string_concat(p.lines[p.order[i]].path, "");
+        if (raw is_like(string_bytes(path), string_bytes(pattern))) { drop drop_pending(root, path); n = n + 1i64; }
+        i = i + 1i64;
+    }
+    pass n;
+};
+func:check_goldens = int32(string:root, Manifest->:m) never fails {
+    int64:bad = 0i64;
+    int64:i = 0i64;
+    while (i < m.order.count) decreases (m.order.count - i) {
+        Golden->:g = @m.lines[m.order[i]];
+        i = i + 1i64;
+        string:path = string_concat(g.path, "");
+        GoldenState:s = raw state_of_golden(root, g);
+        if (s == GoldenState.Good) { continue; }
+        bad = bad + 1i64;
+        string:l = `&{path} &{is (s == GoldenState.Missing) : "isn't there" : (is (s == GoldenState.NoPicture) : "isn't a picture that can be read" : "isn't the picture that the list says")}`;
+        drop tell(l);
+    }
+    string:sum = is (bad == 0i64) : `all &{m.order.count} are as the list says` : `&{bad} of &{m.order.count} aren't as the list says`;
+    drop tell(sum);
+    pass is (bad == 0i64) : GOOD : DIFFERENT;
+};
+func:goldens = int32(Asked->:q) never fails {
+    string:root = string_concat(q.goldens, "");
+    string:pattern = raw word_or(q, 2i64, "*");
+    if (q.words.count > 3i64) { drop complain("one pattern at a time, and between quotes, so that the shell leaves it alone"); pass USAGE; }
+    if (raw is_word(q, 1i64, "pending")) { Manifest:p = raw pending_goldens(root); drop tell_goldens(@p); pass GOOD; }
+    if (raw is_word(q, 1i64, "refuse")) { int64:n = raw refuse_goldens(root, pattern); string:l = `&{n} are gone`; drop tell(l); pass GOOD; }
+    Manifest:m = raw read_manifest(root);
+    if (!m.good) { string:l = `&{root}/&{MANIFEST} has a line that isn't one of it`; drop complain(l); pass DIFFERENT; }
+    if (raw is_word(q, 1i64, "list")) { drop tell_goldens(@m); pass GOOD; }
+    if (raw is_word(q, 1i64, "check")) { pass (raw check_goldens(root, @m)); }
+    if (raw is_word(q, 1i64, "accept")) {
+        Accepted:a = raw accept_goldens(root, pattern);
+        string:l = `&{a.count} golden pictures are new&{is (!a.good) : ", and some couldn't be taken" : ""}`;
+        drop tell(l);
+        pass is (a.good) : GOOD : DIFFERENT;
+    }
+    drop complain("goldens is followed by list, pending, accept, refuse or check");
+    pass USAGE;
+};
+
+// --- Two pictures
+func:load = PlainPicture(string:path) never fails {
+    WholeFile:f = raw read_whole(string_bytes(path), 268435456i64);
+    PlainPicture:p = raw picture_from(f.bytes[0i64...f.bytes.len]);
+    if (!p.good) { string:l = `&{path} can't be read, or isn't a PNG, JPEG or QOI`; drop complain(l); }
+    pass move(p);
+};
+func:save_png = bool(string:path, fixed uint8[]:pixels, int64:w, int64:h) never fails {
+    PictureBytes:b = raw png_of(pixels, w, h);
+    bool:good = b.good;
+    if (good) { good = raw write_whole(string_bytes(path), b.bytes[0i64...b.length], false); }
+    if (!good) { string:l = `&{path} can't be written`; drop complain(l); }
+    pass good;
+};
+func:compare = int32(Asked->:q) never fails {
+    if (q.words.count != 3i64) { drop complain("compare takes two pictures"); pass USAGE; }
+    Profile:p = Profile.Exact;
+    if (raw same_text(string_bytes(q.profile), string_bytes("tolerant"))) { p = Profile.Tolerant; }
+    else if (raw same_text(string_bytes(q.profile), string_bytes("cross-backend"))) { p = Profile.CrossBackend; }
+    else if (!(raw same_text(string_bytes(q.profile), string_bytes("exact")))) { drop complain("--profile is exact, tolerant or cross-backend"); pass USAGE; }
+    PlainPicture:a = raw load(q.words[1i64]);
+    PlainPicture:b = raw load(q.words[2i64]);
+    if (!a.good || !b.good) { pass DIFFERENT; }
+    Comparison:c = raw compare_all(a.pixels[0i64...a.pixels.len], a.width, a.height, b.pixels[0i64...b.pixels.len], b.width, b.height, raw tolerance_of(p));
+    DiffVerdict:v = c.verdict;
+    if ((a.width != b.width) || (a.height != b.height)) { string:l = `&{a.width} x &{a.height}, and &{b.width} x &{b.height}`; drop tell(l); }
+    string:l = `&{is (v.same) : "the same" : "different"}: &{v.different} pixels differ, in &{v.changed} of &{v.tiles} tiles; &{v.wrong} of them so that an eye sees it, and &{v.smooth} on edges that are only smoothed in another way`;
+    drop tell(l);
+    if (v.different > 0i64) {
+        string:k = `the farthest by &{v.most_delta} of 35215; at most &{v.crowd} in a square of 8 x 8, at &{v.worst_x}, &{v.worst_y}; the tile that is least alike: &{v.least_ssim_1000} of 1000`;
+        drop tell(k);
+    }
+    if (string_bytes(q.out).len > 0i64) { if (!(raw save_png(q.out, c.heat.pixels[0i64...c.heat.pixels.len], c.heat.width, c.heat.height))) { pass DIFFERENT; } }
+    pass is (v.same) : GOOD : DIFFERENT;
+};
+
+// --- An .npkreplay
+fixed string[3]:THEME_NAMES = ["dark", "light", "contrast"];
+func:theme_name = string(ThemeKind:k) never fails { pass is (k == ThemeKind.Light) : "light" : (is (k == ThemeKind.Contrast) : "contrast" : "dark"); };
+func:time_of = string(Replay->:r) never fails { int64:n = r.trace.steps.count; int64:us = is (n > 0i64) : r.trace.steps[n - 1i64].at_us : 0i64; pass `&{us / 1000i64} ms`; };
+func:save_pictures = bool(Replay->:r, string:folder) never fails {
+    drop make_folder(string_bytes(folder));
+    bool:good = true;
+    int64:i = 0i64;
+    while (i < r.pictures.count) decreases (r.pictures.count - i) {
+        KeptPicture:k = r.pictures[i];
+        i = i + 1i64;
+        PlainPicture:p = raw picture_from(r.picture_bytes[k.from...k.to]);
+        string:name = is (k.number == 0i64) : `&{folder}/golden.png` : `&{folder}/frame-&{k.number}.png`;
+        if (!p.good) { string:l = `the picture for &{name} is damaged`; drop complain(l); good = false; continue; }
+        if (!(raw save_png(name, p.pixels[0i64...p.pixels.len], p.width, p.height))) { good = false; continue; }
+        drop tell(name);
+    }
+    pass good;
+};
+func:show = int32(Asked->:q) never fails {
+    if (q.words.count != 2i64) { drop complain("show takes one .npkreplay"); pass USAGE; }
+    string:path = string_concat(q.words[1i64], "");
+    WholeFile:f = raw read_whole(string_bytes(path), MOST_FILE);
+    if (!f.good) { string:l = `&{path} can't be read`; drop complain(l); pass DIFFERENT; }
+    Replay:r = raw read_replay(f.bytes[0i64...f.bytes.len]);
+    if (r.fault != ReplayFault.None) { string:why = raw fault_words(r.fault); string:l = `&{path}: &{why}`; drop complain(l); pass DIFFERENT; }
+    string:head = `&{r.suite}: &{r.test}, &{r.config.width} x &{r.config.height} at &{r.config.scale_120 * 5i64 / 6i64} %, &{raw theme_name(r.config.theme)}, seed &{raw hex_of(r.config.seed)}`;
+    drop tell_text(string_bytes(head));
+    string:much = `&{r.trace.steps.count} steps and &{r.trace.frames.count} frames in &{raw time_of(@r)}; &{r.pictures.count} pictures are in it&{is (r.left_out) : ", and the oldest were left out" : ""}`;
+    drop tell(much);
+    if (r.rule.count > 0i64) {
+        string:why = raw text_of(r.rule[0i64...r.rule.count]);
+        string:l = `&{"\n"}after step &{r.failed_step}: &{why}`;
+        drop tell_text(string_bytes(l));
+        drop tell_text(r.said[0i64...r.said.count]);
+    }
+    drop tell("\nwhat has happened, as a scenario:");
+    drop tell_text(r.story[0i64...r.story.count]);
+    if (r.tree.count > 0i64) { drop tell("\nwhat was in the window:"); drop tell_text(r.tree[0i64...r.tree.count]); }
+    if (string_bytes(q.pictures).len > 0i64) { if (!(raw save_pictures(@r, q.pictures))) { pass DIFFERENT; } }
+    pass GOOD;
+};
+
+// --- Looking on
+func:watch = int32(Asked->:q) never fails {
+    if ((q.words.count != 2i64) || (string_bytes(q.pictures).len == 0i64)) { drop complain("watch takes a socket, and --pictures=FOLDER for what it sees"); pass USAGE; }
+    int64:s = raw connect_to(q.words[1i64]);
+    if (s < 0i64) { string:l = `nobody is at &{q.words[1i64]}`; drop complain(l); pass DIFFERENT; }
+    string:folder = string_concat(q.pictures, "");
+    drop make_folder(string_bytes(folder));
+    bool:good = true;
+    while (true) unbounded {
+        Message:m = raw next_message(s);
+        if (m.kind == MessageKind.Gone) { break; }
+        if (m.kind == MessageKind.Odd) { drop complain("what comes from there isn't from a suite"); good = false; break; }
+        if (m.kind == MessageKind.Test) { string:l = raw text_of(m.bytes[0i64...m.bytes.count]); drop tell(l); continue; }
+        if (m.kind == MessageKind.Said) { drop tell_text(m.bytes[0i64...m.bytes.count]); continue; }
+        if (m.kind != MessageKind.Frame) { continue; }
+        PlainPicture:p = raw picture_from(m.bytes[16i64...m.bytes.count]);
+        string:name = `&{folder}/frame-&{m.frame}.png`;
+        if (!p.good) { continue; }
+        if (!(raw save_png(name, p.pixels[0i64...p.pixels.len], p.width, p.height))) { good = false; break; }
+        string:l = `&{name}  &{m.at_us / 1000i64} ms`;
+        drop tell(l);
+    }
+    drop hang_up(s);
+    pass is (good) : GOOD : DIFFERENT;
+};
+func:main = int32(cstring[]:args) {
+    Asked:q = raw read_args(args);
+    if (string_bytes(q.odd).len > 0i64) { string:l = `"&{q.odd}" isn't an option. "npktest-ui help" says which there are`; drop complain(l); exit USAGE; }
+    if (raw is_word(@q, 0i64, "goldens")) { exit raw goldens(@q); }
+    if (raw is_word(@q, 0i64, "compare")) { exit raw compare(@q); }
+    if (raw is_word(@q, 0i64, "show")) { exit raw show(@q); }
+    if (raw is_word(@q, 0i64, "watch")) { exit raw watch(@q); }
+    if (raw is_word(@q, 0i64, "help")) { drop tell(HELP); exit GOOD; }
+    drop complain("what should be done? \"npktest-ui help\" says what there is");
+    exit USAGE;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds, IntOverflow, CastRange, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated, HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak) { exit 90i32; },
+        (*) { exit 99i32; }
+    }
+};
