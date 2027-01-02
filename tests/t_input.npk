@@ -8,7 +8,7 @@ use "../src/store/words.npk".{owned};
 use "./room.npk".*;
 use "./told.npk".*;
 
-pub fixed string:INPUT_TESTS = "input: many things\ninput: scales\ninput: writing\ninput: composing\ninput: keys\ninput: modifiers\ninput: covered\ninput: files\ninput: dialog\ninput: fingers";
+pub fixed string:INPUT_TESTS = "input: many things\ninput: scales\ninput: writing\ninput: composing\ninput: keys\ninput: modifiers\ninput: covered\ninput: files\ninput: dialog\ninput: size\ninput: fingers";
 async func:many_things = NIL(Tester->:t) {
     Room:r = raw room(MANY);
     r.a = 5000i64;
@@ -222,6 +222,22 @@ async func:dialog = NIL(Tester->:t) {
     drop r.ends();
     pass NIL;
 };
+// A program that asks for another size of its window has it at once, as where nobody stands in the way. And what a key is without modifiers
+async func:sizes = NIL(Tester->:t) {
+    Room:r = raw room(SIZES);
+    r.a = 500i64;
+    r.b = 300i64;
+    drop begin(t, @r);
+    relay expect(t, (t.ui.width != (500i64 << 6i64)) && (t.ui.height != (300i64 << 6i64)), "it has another size before");
+    relay click(t, @r, raw by_role(Role.Button, "Another size"));
+    relay (await settle(t, @r));
+    discard(relay expect_asked(t, WishKind.Size, ""));
+    relay expect(t, (t.ui.width == (500i64 << 6i64)) && (t.ui.height == (300i64 << 6i64)) && (t.ui.nodes[0i64].width == (500i64 << 6i64)), `the window is &{t.ui.nodes[0i64].width >> 6i64} x &{t.ui.nodes[0i64].height >> 6i64}`);
+    relay press(t, @r, "Shift+a");
+    relay expect(t, r.hit == 97i64, `the key is &{r.hit} without Shift`);
+    drop r.ends();
+    pass NIL;
+};
 async func:fingers = NIL(Tester->:t) {
     Room:r = raw room(GRID);
     drop begin(t, @r);
@@ -287,6 +303,7 @@ pub async func:run_input = NIL(Tester->:t, string:test) {
     else if (raw is_test(test, "input: modifiers")) { relay (await with_modifiers(t)); }
     else if (raw is_test(test, "input: covered")) { relay (await covered(t)); }
     else if (raw is_test(test, "input: dialog")) { relay (await dialog(t)); }
+    else if (raw is_test(test, "input: size")) { relay (await sizes(t)); }
     else if (raw is_test(test, "input: fingers")) { relay (await fingers(t)); }
     else if (raw is_test(test, "input: files")) { relay (await files(t)); }
     pass NIL;

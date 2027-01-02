@@ -24,6 +24,7 @@ pub fixed int64:CODE = 14i64;                   // the code editor
 pub fixed int64:HOSTILE = 15i64;                // names that could do something in a report
 pub fixed int64:FILES = 16i64;                  // reads a file in the background
 pub fixed int64:WRONG_STATE = 17i64;            // has the focus and can't have it
+pub fixed int64:SIZES = 18i64;                  // a button that asks for a window of `a` x `b`. `hit` is the last key without modifiers
 // Ways to show the focus
 pub fixed int64:NOT_AT_ALL = 0i64;
 pub fixed int64:AS_ALWAYS = 1i64;               // the ring of the toolkit
@@ -237,6 +238,7 @@ impl:Room:Program = {
             },
             (FILES) { drop show_files(self, ui); },
             (WRONG_STATE) { drop named(ui, "Plain"); int64:key = raw coming_key(ui); discard(raw bare_button(ui, "Plain", 80i64, 32i64, CLICKS, ui.theme.accent)); ui.focus = key; },
+            (SIZES) { if (ui.key_there) { self.hit = ui.event.bare_key; } if (raw main_button(ui, "Another size")) { drop resize_window(ui, self.a, self.b); } },
             (*) { }
         }
         drop close_box(ui);

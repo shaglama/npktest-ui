@@ -34,7 +34,7 @@ pub struct:Tester = {
     Ui:ui; UiEvents:queue; Scene:scene;
     SurfaceId:surface; SurfaceId:beside;        // the second is the GPU's, when both draw
     string:driver; string:lavapipe;             // the helper of npkvulkan, and the manifest of Mesa's driver
-    bool:open; bool:closed; bool:asked_to_close;
+    bool:open; bool:closed; bool:asked_to_close; bool:resized;
     bool:dirty;                                 // the window isn't as the last picture shows it
     int64:now_us; int64:drawn_us;               // the clock, and the time of the last frame
     buffer:pixels; int64:wide; int64:high; uint64:hash; int64:frames;       // the last picture: blue, green, red, alpha, multiplied by it
@@ -86,7 +86,7 @@ pub func:tester = Tester(StageConfig:c) never fails {
     List<Icons>:k = raw list_init::<Icons>(1i64);
     drop list_push(@k, raw new_icons());
     Tester:t = Tester{ config: c, renderers: move(r), engines: move(e), icons: move(k), stock: raw read_words(""), ui: raw new_ui(UiTools{ engine: 0i64, session: 0i64, icons: 0i64, pictures: 0i64, shaders: 0i64 }, raw theme_for(c.theme, c.still)),
-        queue: raw ui_events(), scene: raw new_scene(), surface: NO_SURFACE, beside: NO_SURFACE, driver: "", lavapipe: "", open: false, closed: false, asked_to_close: false, dirty: false, now_us: 0i64, drawn_us: 0i64, pixels: buffer_new(0i64), wide: 0i64, high: 0i64, hash: 0u64,
+        queue: raw ui_events(), scene: raw new_scene(), surface: NO_SURFACE, beside: NO_SURFACE, driver: "", lavapipe: "", open: false, closed: false, asked_to_close: false, resized: false, dirty: false, now_us: 0i64, drawn_us: 0i64, pixels: buffer_new(0i64), wide: 0i64, high: 0i64, hash: 0u64,
         frames: 0i64, before: buffer_new(0i64), plain: raw new_scene(), plain_on: NO_SURFACE, under: buffer_new(0i64), openers: raw list_init::<int64>(1i64), last_focus: 0i64, quiet: false, trace: raw new_trace(), atom: 0i64, traced_us: 0i64, early: false, held: 0i64, mods: 0i64, later: raw list_init::<Later>(1i64), later_bytes: raw no_bytes(), tree: raw list_init::<AccessNode>(32i64), tree_view: -1i64, clipboard: raw no_bytes(), chosen: raw no_bytes(),
         picture: raw no_bytes(), title: raw no_bytes(), heard: raw list_init::<Heard>(4i64), heard_bytes: raw no_bytes(), waivers: raw list_init::<Waiver>(1i64), rule: raw no_bytes(), said: raw no_bytes(), failed_step: -1i64, warned: raw no_bytes(), story: raw no_bytes(),
         folder: "goldens", suite: "suite", test: "test", updates: false, kept: raw list_init::<KeptFrame>(1i64), kept_bytes: raw no_bytes(), left_out: false, wanted: raw no_bytes(), asked: raw no_bytes(), watch: raw no_watch(), own_fonts: 0u64, added_fonts: 0u64 };
@@ -115,7 +115,7 @@ pub func:start_again = NIL(Tester->:t) never fails {
     t.tree_view = -1i64;
     t.atom = 0i64; t.traced_us = 0i64; t.early = false; t.held = 0i64; t.mods = 0i64; t.failed_step = -1i64; t.drawn_us = 0i64; t.frames = 0i64;
     t.open = true;
-    t.closed = false; t.asked_to_close = false;
+    t.closed = false; t.asked_to_close = false; t.resized = false;
     t.dirty = true;
     drop set_clock(t, 0i64);
     pass NIL;

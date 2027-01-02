@@ -38,6 +38,8 @@ func:hear_once = bool(Tester->:t) never fails {
             more = true;
         }
         else if (w.kind == WishKind.PasteChosen) { UiEvent:e = raw ui_event(UiEventKind.Paste); e.time_ns = t.ui.now; List<uint8>:q = raw copy_of(t.chosen[0i64...t.chosen.count]); drop put_event(@t.queue, e, q[0i64...q.count]); more = true; }
+        // As a window does that is neither maximized nor the whole screen
+        else if (w.kind == WishKind.Size) { t.ui.width = (is (w.a < 1i64) : 1i64 : w.a) << 6i64; t.ui.height = (is (w.b < 1i64) : 1i64 : w.b) << 6i64; t.resized = true; more = true; }
         i = i + 1i64;
     }
     drop list_clear(@t.ui.wishes);
@@ -46,7 +48,7 @@ func:hear_once = bool(Tester->:t) never fails {
 };
 pub func:hear<P: Program> = NIL(Tester->:t, P->:p) never fails {
     int64:turns = 16i64;
-    while (turns > 0i64) decreases turns { turns = turns - 1i64; if (!(raw hear_once(t))) { break; } drop take_events(p, @t.ui, @t.queue); if (t.asked_to_close) { t.asked_to_close = false; if (!t.ui.stays) { t.closed = true; } } }
+    while (turns > 0i64) decreases turns { turns = turns - 1i64; if (!(raw hear_once(t))) { break; } if (t.resized) { t.resized = false; t.dirty = true; discard(raw describe(p, @t.ui)); } drop take_events(p, @t.ui, @t.queue); if (t.asked_to_close) { t.asked_to_close = false; if (!t.ui.stays) { t.closed = true; } } }
     pass NIL;
 };
 // Describes the window again, and says so when it never comes to rest: something in it is used whenever it is described
@@ -76,8 +78,8 @@ func:event_of = UiEvent(Ui->:ui, UiStep->:s) never fails {
     pick (s.kind) {
         (STEP_MOVE) { e.mods = s.c & MOD_ALL; }, (STEP_DOWN) { e.button = s.a; e.mods = s.c & MOD_ALL; }, (STEP_UP) { e.button = s.a; e.mods = s.c & MOD_ALL; },
         (STEP_WHEEL) { e.dx = s.a; e.dy = s.b; e.fine = (s.c & 256i64) != 0i64; e.mods = s.c & MOD_ALL; },
-        (STEP_KEY_DOWN) { e.key = s.a; e.base_key = s.b; e.mods = s.c & MOD_ALL; e.repeat = (s.c & 256i64) != 0i64; },
-        (STEP_KEY_UP) { e.key = s.a; e.base_key = s.b; e.mods = s.c & MOD_ALL; },
+        (STEP_KEY_DOWN) { e.key = s.a; e.base_key = s.b; e.bare_key = s.b; e.mods = s.c & MOD_ALL; e.repeat = (s.c & 256i64) != 0i64; },
+        (STEP_KEY_UP) { e.key = s.a; e.base_key = s.b; e.bare_key = s.b; e.mods = s.c & MOD_ALL; },
         (STEP_PREEDIT) { e.from = s.a; e.to = s.b; },
         (STEP_FINGER_DOWN) { e.button = s.a; }, (STEP_FINGER_MOVE) { e.button = s.a; }, (STEP_FINGER_UP) { e.button = s.a; },
         (STEP_DRAG_OVER) { e.from = s.a; }, (STEP_DROP) { e.from = s.a; },
